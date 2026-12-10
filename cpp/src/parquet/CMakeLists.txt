@@ -474,6 +474,30 @@ endif()
 add_parquet_test(file_deserialize_test SOURCES file_deserialize_test.cc)
 add_parquet_test(schema_test)
 
+# OnPair is an evaluation codec rather than a Parquet encoding. Keep its
+# implementation and standalone checks out of the installed Parquet library,
+# while ensuring that the maintained evaluation code is built by CI.
+if(ARROW_BUILD_TESTS OR ARROW_BUILD_BENCHMARKS)
+  add_library(parquet_onpair_experimental STATIC onpair/onpair.cc)
+  target_include_directories(parquet_onpair_experimental
+                             PUBLIC ${CMAKE_SOURCE_DIR}/src)
+endif()
+
+if(ARROW_BUILD_TESTS)
+  add_executable(parquet-onpair-narrow-budget-test onpair/narrow_budget_test.cc)
+  add_executable(parquet-onpair-onpair-test onpair/onpair_test_standalone.cc)
+
+  set(PARQUET_ONPAIR_TEST_TARGETS
+      parquet-onpair-narrow-budget-test
+      parquet-onpair-onpair-test)
+  foreach(_onpair_target ${PARQUET_ONPAIR_TEST_TARGETS})
+    target_link_libraries(${_onpair_target} PRIVATE parquet_onpair_experimental)
+    add_test(NAME ${_onpair_target} COMMAND ${_onpair_target})
+    set_tests_properties(${_onpair_target} PROPERTIES LABELS parquet-tests)
+  endforeach()
+  add_dependencies(parquet-tests ${PARQUET_ONPAIR_TEST_TARGETS})
+endif()
+
 add_parquet_benchmark(bloom_filter_benchmark SOURCES bloom_filter_benchmark.cc
                       benchmark_util.cc)
 add_parquet_benchmark(column_reader_benchmark)
