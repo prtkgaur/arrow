@@ -345,12 +345,16 @@ int64_t EstimateDeltaCostBits(const T* values, int32_t num_elements) {
 ///             holds the differences if the plan chose the delta mode, and is
 ///             clobbered either way
 /// \param[in] force_delta choose delta regardless of its estimated or exact cost
+/// \param[in] extra_delta_bits side data the delta mode carries beyond the start
+///             value, charged against it, such as the lane bases of a FastLanes
+///             delta vector
 ///
 /// The cheaper of the plain and the delta plan is kept.
 template <typename T>
 PforVectorPlan<T> ChooseVectorPlan(const T* values, int32_t num_elements,
                                    T* delta_scratch, bool delta_enabled,
-                                   bool force_delta = false) {
+                                   bool force_delta = false,
+                                   int64_t extra_delta_bits = 0) {
   const FrameChoice<T> raw = ChooseFrameAndWidth<T>(values, num_elements);
 
   PforVectorPlan<T> plan;
@@ -366,13 +370,15 @@ PforVectorPlan<T> ChooseVectorPlan(const T* values, int32_t num_elements,
     return plan;
   }
 
-  // A delta vector also stores its start value.
-  const int64_t start_value_bits = static_cast<int64_t>(sizeof(T)) * 8;
+  // A delta vector also stores its start value and any lane bases.
+  const int64_t delta_overhead_bits =
+      static_cast<int64_t>(sizeof(T)) * 8 + extra_delta_bits;
 
   // Skip the delta search when the sampled estimate is not below the plain cost.
   // The estimate is a sample, so this can skip a delta plan that would be cheaper.
-  if (!force_delta && EstimateDeltaCostBits<T>(values, num_elements) + start_value_bits >=
-                          plan.cost_bits) {
+  if (!force_delta &&
+      EstimateDeltaCostBits<T>(values, num_elements) + delta_overhead_bits >=
+          plan.cost_bits) {
     return plan;
   }
 
@@ -382,7 +388,7 @@ PforVectorPlan<T> ChooseVectorPlan(const T* values, int32_t num_elements,
   const FrameChoice<T> delta =
       ChooseFrameAndWidth<T>(delta_scratch, num_elements, delta_bounds);
 
-  const int64_t delta_cost = delta.cost_bits + start_value_bits;
+  const int64_t delta_cost = delta.cost_bits + delta_overhead_bits;
   if (force_delta || delta_cost < plan.cost_bits) {
     plan.delta = true;
     plan.frame_of_reference = delta.frame_of_reference;
