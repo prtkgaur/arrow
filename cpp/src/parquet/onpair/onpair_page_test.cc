@@ -1,0 +1,363 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+// Tests of the stored OnPair format: round trips at every code width and page shape,
+// a fixed page whose bytes the format document determines, and a malformed page for
+// every field a reader checks. Pages and dictionaries are decoded from heap blocks of
+// exactly their size, so under AddressSanitizer a read past one is caught.
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "parquet/onpair/onpair.h"
+#include "parquet/onpair/onpair_page.h"
+
+namespace op = parquet::onpair;
+
+namespace {
+
+int g_failures = 0;
+
+void Fail(const std::string& name, const std::string& what) {
+  std::printf("  FAIL %s: %s\n", name.c_str(), what.c_str());
+  ++g_failures;
+}
+
+template <typename F>
+void ExpectThrow(const std::string& name, F f) {
+  try {
+    f();
+    Fail(name, "accepted malformed input");
+  } catch (const std::invalid_argument&) {
+  }
+}
+
+// A heap block holding exactly `bytes`, nothing after it.
+struct Exact {
+  explicit Exact(const std::vector<uint8_t>& bytes)
+      : data(new uint8_t[bytes.empty() ? 1 : bytes.size()]), size(bytes.size()) {
+    if (!bytes.empty()) std::memcpy(data.get(), bytes.data(), size);
+  }
+  std::unique_ptr<uint8_t[]> data;
+  size_t size;
+};
+
+// The values of rows [first, first + n) of `col`, decoded from its codes directly.
+std::vector<std::string> Expected(const op::Column& col, size_t first, size_t n) {
+  std::vector<std::string> out;
+  for (size_t r = first; r < first + n; ++r) {
+    std::string v;
+    for (uint32_t c = col.row_offsets[r]; c < col.row_offsets[r + 1]; ++c) {
+      v.append(reinterpret_cast<const char*>(col.dict.token_ptr(col.codes[c])),
+               col.dict.token_len(col.codes[c]));
+    }
+    out.push_back(std::move(v));
+  }
+  return out;
+}
+
+// Write the column as one dictionary page and pages of `rows_per_page` rows, read it
+// back the way a reader would, and compare every page and every row with the column.
+void RoundTrip(const std::string& name, const op::Column& col, size_t rows_per_page) {
+  const Exact dict_page(op::SerializeDictionary(col.dict));
+  if (dict_page.size != op::SerializedDictionaryBytes(col.dict))
+    Fail(name, "dictionary size estimate is wrong");
+  const op::CompactDictionary dict =
+      op::ParseDictionary(dict_page.data.get(), dict_page.size);
+  if (dict.offsets != col.dict.offsets ||
+      std::memcmp(dict.bytes.data(), col.dict.bytes.data(), dict.logical_bytes()) != 0) {
+    Fail(name, "dictionary does not round-trip");
+    return;
+  }
+  op::StridedDictionary view;
+  view.Build(dict);
+  const size_t rows = col.num_rows();
+  for (size_t first = 0; first < rows || first == 0; first += rows_per_page) {
+    const size_t n = std::min(rows_per_page, rows - first);
+    const Exact page(op::EncodePage(col, first, n));
+    if (page.size != op::EncodedPageBytes(col, first, n))
+      Fail(name, "page size estimate is wrong");
+    const std::vector<std::string> want = Expected(col, first, n);
+    size_t total = 0;
+    for (const auto& v : want) total += v.size();
+    std::vector<uint8_t> out(total + op::kDecodePadding);
+    std::vector<int32_t> offsets(n + 1);
+    const size_t w = op::DecodePage(view, page.data.get(), page.size, out.data(),
+                                    out.size(), offsets.data());
+    if (w != total) {
+      Fail(name, "page at row " + std::to_string(first) + " decodes the wrong size");
+      return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const std::string got(reinterpret_cast<const char*>(out.data()) + offsets[i],
+                            offsets[i + 1] - offsets[i]);
+      if (got != want[i]) {
+        Fail(name, "row " + std::to_string(first + i) + " decodes wrong in its page");
+        return;
+      }
+      std::vector<uint8_t> one(
+          (col.row_offsets[first + i + 1] - col.row_offsets[first + i]) *
+              op::kMaxTokenSize +
+          op::kDecodePadding);
+      const size_t len =
+          op::DecodeRow(view, page.data.get(), page.size, i, one.data(), one.size());
+      if (std::string(reinterpret_cast<const char*>(one.data()), len) != want[i]) {
+        Fail(name, "row " + std::to_string(first + i) + " read alone is wrong");
+        return;
+      }
+    }
+    if (rows == 0) break;
+  }
+}
+
+// A dictionary of `ntok` tokens, token t being 1 + t % 16 bytes, and `rows` rows of
+// random codes, 0 to 40 codes each. Exercises every code width without training.
+op::Column Synthetic(size_t ntok, size_t rows, uint32_t seed) {
+  std::mt19937 rng(seed);
+  op::Column col;
+  col.dict.offsets.push_back(0);
+  for (size_t t = 0; t < ntok; ++t) {
+    const size_t len = 1 + t % op::kMaxTokenSize;
+    for (size_t k = 0; k < len; ++k)
+      col.dict.bytes.push_back(static_cast<uint8_t>(rng()));
+    col.dict.offsets.push_back(static_cast<uint32_t>(col.dict.bytes.size()));
+  }
+  col.dict.bytes.resize(col.dict.bytes.size() + op::kMaxTokenSize, 0);
+  col.dict.RecomputeMaxTokenLen();
+  col.row_offsets.push_back(0);
+  for (size_t r = 0; r < rows; ++r) {
+    const size_t n = rng() % 41;
+    for (size_t k = 0; k < n; ++k)
+      col.codes.push_back(static_cast<uint16_t>(rng() % ntok));
+    col.row_offsets.push_back(static_cast<uint32_t>(col.codes.size()));
+  }
+  return col;
+}
+
+void TestWidthsAndShapes() {
+  // Token counts that give every code width from 1 to 16, at the edges of each.
+  std::vector<size_t> counts{1, 2, 3, 4, 5};
+  for (size_t b = 3; b <= 16; ++b) {
+    counts.push_back((size_t{1} << (b - 1)) + 1);
+    counts.push_back(size_t{1} << b);
+  }
+  for (size_t ntok : counts) {
+    const op::Column col = Synthetic(ntok, 300, static_cast<uint32_t>(ntok));
+    for (size_t per_page :
+         {size_t{1}, size_t{63}, size_t{64}, size_t{65}, size_t{129}, size_t{300}}) {
+      RoundTrip("width " + std::to_string(op::CodeWidth(ntok)) + " tokens " +
+                    std::to_string(ntok) + " page " + std::to_string(per_page),
+                col, per_page);
+    }
+  }
+  RoundTrip("no rows", Synthetic(7, 0, 1), 10);
+}
+
+void TestTrainedColumns() {
+  std::vector<std::string> rows;
+  for (int i = 0; i < 5000; ++i) {
+    switch (i % 4) {
+      case 0:
+        rows.push_back("");
+        break;
+      case 1:
+        rows.push_back(std::string(1, static_cast<char>(i % 256)));
+        break;
+      case 2:
+        rows.push_back("https://example.com/item/" + std::to_string(i));
+        break;
+      default:
+        rows.push_back(std::string(300 + i % 200, static_cast<char>('a' + i % 3)));
+    }
+  }
+  std::vector<uint8_t> bytes;
+  std::vector<uint32_t> offsets{0};
+  for (const auto& s : rows) {
+    bytes.insert(bytes.end(), s.begin(), s.end());
+    offsets.push_back(static_cast<uint32_t>(bytes.size()));
+  }
+  const op::Column col =
+      op::CompressAuto(bytes.data(), bytes.size(), offsets.data(), rows.size(), {});
+  RoundTrip("trained, empty, binary and long values", col, 1000);
+  RoundTrip("trained, one page", col, rows.size());
+}
+
+// The page format document determines these bytes. Dictionary: version 1, 3 tokens,
+// lengths 1, 2, 3 packed as 4-bit (length - 1) values, then "a", "bc", "def". Data page:
+// three values "abc", "" and "defa", that is codes [0, 1], [] and [2, 0]; code width 2,
+// count width 2 (largest count 2), index width 1 (one entry, 0).
+const std::vector<uint8_t> kGoldenDictionary = {0x01, 0x03, 0x10, 0x02, 'a',
+                                                'b',  'c',  'd',  'e',  'f'};
+const std::vector<uint8_t> kGoldenPage = {
+    0x01, 0x02, 0x01,  // version, count width, index width
+    0x03, 0x04, 0x07,  // 3 values, 4 codes, 7 bytes
+    0x22,              // counts 2, 0, 2 at 2 bits: 10 00 10 -> 0b00100010
+    0x00,              // index entry 0
+    0x24,              // codes 0, 1, 2, 0 at 2 bits: 00 01 10 00 -> 0b00100100
+};
+
+void TestGolden() {
+  op::Column col;
+  col.dict.offsets = {0, 1, 3, 6};
+  col.dict.bytes = {'a', 'b', 'c', 'd', 'e', 'f'};
+  col.dict.bytes.resize(col.dict.bytes.size() + op::kMaxTokenSize, 0);
+  col.dict.RecomputeMaxTokenLen();
+  col.codes = {0, 1, 2, 0};
+  col.row_offsets = {0, 2, 2, 4};
+  if (op::SerializeDictionary(col.dict) != kGoldenDictionary)
+    Fail("golden", "the writer's dictionary page differs from the documented bytes");
+  if (op::EncodePage(col, 0, 3) != kGoldenPage)
+    Fail("golden", "the writer's data page differs from the documented bytes");
+  const Exact d(kGoldenDictionary), p(kGoldenPage);
+  op::StridedDictionary view;
+  view.Build(op::ParseDictionary(d.data.get(), d.size));
+  std::vector<uint8_t> out(7 + op::kDecodePadding);
+  std::vector<int32_t> offsets(4);
+  op::DecodePage(view, p.data.get(), p.size, out.data(), out.size(), offsets.data());
+  if (std::string(reinterpret_cast<const char*>(out.data()), 7) != "abcdefa" ||
+      offsets != std::vector<int32_t>{0, 3, 3, 7}) {
+    Fail("golden", "the documented page decodes wrong");
+  }
+}
+
+void TestMalformed() {
+  const Exact d(kGoldenDictionary);
+  op::StridedDictionary view;
+  view.Build(op::ParseDictionary(d.data.get(), d.size));
+  std::vector<uint8_t> out(64);
+  std::vector<int32_t> offsets(16);
+  auto page = [&](const std::string& name, std::vector<uint8_t> bytes) {
+    const Exact p(bytes);
+    ExpectThrow(name + " (page)", [&] {
+      op::DecodePage(view, p.data.get(), p.size, out.data(), out.size(), offsets.data());
+    });
+  };
+  auto dict = [&](const std::string& name, std::vector<uint8_t> bytes) {
+    const Exact p(bytes);
+    ExpectThrow(name, [&] { op::ParseDictionary(p.data.get(), p.size); });
+  };
+  auto with = [](std::vector<uint8_t> b, size_t i, uint8_t v) {
+    b[i] = v;
+    return b;
+  };
+  const std::vector<uint8_t>& g = kGoldenPage;
+
+  dict("dictionary: empty", {});
+  dict("dictionary: version", with(kGoldenDictionary, 0, 2));
+  dict("dictionary: no tokens", {0x01, 0x00});
+  dict("dictionary: too many tokens", {0x01, 0x81, 0x80, 0x04});
+  dict("dictionary: varint too long",
+       {0x01, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01});
+  dict("dictionary: lengths truncated", {0x01, 0x03, 0x10});
+  dict("dictionary: bytes short",
+       std::vector<uint8_t>(kGoldenDictionary.begin(), kGoldenDictionary.end() - 1));
+  {
+    auto extra = kGoldenDictionary;
+    extra.push_back('g');
+    dict("dictionary: trailing byte", extra);
+  }
+
+  page("version", with(g, 0, 2));
+  page("count width 0", with(g, 1, 0));
+  page("count width 33", with(g, 1, 33));
+  page("index width 0", with(g, 2, 0));
+  page("index width 33", with(g, 2, 33));
+  page("truncated header", std::vector<uint8_t>(g.begin(), g.begin() + 5));
+  page("value count past the sections", with(g, 3, 0x05));
+  page("code count past the stream", with(g, 4, 0x05));
+  page("decoded size below the code count", with(g, 5, 0x03));
+  page("decoded size above 16 per code", with(g, 5, 0x41));
+  page("decoded size does not match the tokens", with(g, 5, 0x08));
+  page("counts do not sum to the code count", with(g, 6, 0x12));
+  page("index entry is wrong", with(g, 7, 0x01));
+  page("code past the dictionary", with(g, 8, 0x27));
+  page("page one byte short", std::vector<uint8_t>(g.begin(), g.end() - 1));
+  {
+    auto extra = g;
+    extra.push_back(0);
+    page("trailing byte", extra);
+  }
+  {
+    std::vector<uint8_t> huge = {0x01, 0x01, 0x01, 0xFF, 0xFF,
+                                 0xFF, 0xFF, 0x0F, 0x00, 0x00};
+    page("too many values", huge);
+  }
+
+  const Exact p(g);
+  ExpectThrow("output too small", [&] {
+    op::DecodePage(view, p.data.get(), p.size, out.data(), 7, offsets.data());
+  });
+  ExpectThrow("null output", [&] {
+    op::DecodePage(view, p.data.get(), p.size, nullptr, 64, offsets.data());
+  });
+  ExpectThrow("null offsets", [&] {
+    op::DecodePage(view, p.data.get(), p.size, out.data(), out.size(), nullptr);
+  });
+  ExpectThrow("row out of range", [&] {
+    op::DecodeRow(view, p.data.get(), p.size, 3, out.data(), out.size());
+  });
+  ExpectThrow("row output too small",
+              [&] { op::DecodeRow(view, p.data.get(), p.size, 0, out.data(), 16); });
+  {
+    // A single-row read walks the counts from its index entry; a count that runs past
+    // the codes must be caught there.
+    const Exact bad(with(g, 6, 0x23));
+    ExpectThrow("row read past the codes", [&] {
+      op::DecodeRow(view, bad.data.get(), bad.size, 2, out.data(), out.size());
+    });
+  }
+  ExpectThrow("page for a larger dictionary",
+              [&] { op::ParsePage(p.data.get(), p.size, 0); });
+}
+
+// The writer refuses columns it would otherwise store wrongly.
+void TestWriterRejects() {
+  op::Column col = Synthetic(5, 10, 3);
+  ExpectThrow("rows past the column", [&] { op::EncodePage(col, 5, 6); });
+  op::Column bad = col;
+  bad.codes[0] = 5;
+  ExpectThrow("code past the dictionary", [&] { op::EncodePage(bad, 0, 10); });
+  bad = col;
+  bad.dict.offsets[2] = bad.dict.offsets[1];
+  ExpectThrow("empty token", [&] { op::SerializeDictionary(bad.dict); });
+  bad = col;
+  bad.dict.offsets.assign({0});
+  ExpectThrow("no tokens", [&] { op::SerializeDictionary(bad.dict); });
+}
+
+}  // namespace
+
+int main() {
+  TestWidthsAndShapes();
+  TestTrainedColumns();
+  TestGolden();
+  TestMalformed();
+  TestWriterRejects();
+  if (g_failures != 0) {
+    std::printf("%d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("all OnPair page checks passed\n");
+  return 0;
+}

@@ -478,7 +478,7 @@ add_parquet_test(schema_test)
 # implementation and standalone checks out of the installed Parquet library,
 # while ensuring that the maintained evaluation code is built by CI.
 if(ARROW_BUILD_TESTS OR ARROW_BUILD_BENCHMARKS)
-  add_library(parquet_onpair_experimental STATIC onpair/onpair.cc)
+  add_library(parquet_onpair_experimental STATIC onpair/onpair.cc onpair/onpair_page.cc)
   target_include_directories(parquet_onpair_experimental
                              PUBLIC ${CMAKE_SOURCE_DIR}/src)
 endif()
@@ -487,11 +487,13 @@ if(ARROW_BUILD_TESTS)
   add_executable(parquet-onpair-compress-auto-test onpair/compress_auto_test.cc)
   add_executable(parquet-onpair-narrow-budget-test onpair/narrow_budget_test.cc)
   add_executable(parquet-onpair-onpair-test onpair/onpair_test_standalone.cc)
+  add_executable(parquet-onpair-page-test onpair/onpair_page_test.cc)
 
   set(PARQUET_ONPAIR_TEST_TARGETS
       parquet-onpair-compress-auto-test
       parquet-onpair-narrow-budget-test
-      parquet-onpair-onpair-test)
+      parquet-onpair-onpair-test
+      parquet-onpair-page-test)
   foreach(_onpair_target ${PARQUET_ONPAIR_TEST_TARGETS})
     target_link_libraries(${_onpair_target} PRIVATE parquet_onpair_experimental)
     add_test(NAME ${_onpair_target} COMMAND ${_onpair_target})
