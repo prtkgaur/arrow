@@ -424,6 +424,35 @@ void LongTokenCapTest() {
   }
 }
 
+// max_training_bytes stops training early: a tiny budget trains fewer tokens, and the
+// column still decodes. A zero budget is rejected.
+void TrainingBudgetTest() {
+  const std::vector<std::string> rows = SyntheticUrls(20000);
+  std::vector<uint8_t> bytes;
+  std::vector<uint32_t> offsets{0};
+  for (const auto& r : rows) {
+    bytes.insert(bytes.end(), r.begin(), r.end());
+    offsets.push_back(static_cast<uint32_t>(bytes.size()));
+  }
+  const size_t n = rows.size();
+  op::Config cfg = op::Config::Dict16();
+  const size_t full =
+      op::Compress(bytes.data(), bytes.size(), offsets.data(), n, cfg).dict.num_tokens();
+  cfg.max_training_bytes = 2000;
+  const op::Column col = op::Compress(bytes.data(), bytes.size(), offsets.data(), n, cfg);
+  std::vector<uint8_t> out(bytes.size() + op::kDecodePadding);
+  const size_t w = op::DecompressInto(col, out.data(), out.size());
+  if (w != bytes.size() || std::memcmp(out.data(), bytes.data(), w) != 0 ||
+      col.dict.num_tokens() >= full) {
+    std::printf("  FAIL %-22s: %zu tokens at 2,000 bytes against %zu, or wrong bytes\n",
+                "training budget", col.dict.num_tokens(), full);
+    ++g_failures;
+  }
+  cfg.max_training_bytes = 0;
+  ExpectInvalid([&] { op::Compress(bytes.data(), bytes.size(), offsets.data(), n, cfg); },
+                "zero training budget");
+}
+
 }  // namespace
 
 int main() {
@@ -432,6 +461,7 @@ int main() {
   PruneUnusedTokensTest();
   TightOutputTest();
   LongTokenCapTest();
+  TrainingBudgetTest();
 
   for (uint8_t bits = 9; bits <= 16; ++bits) {
     // Mixed lengths incl. empty, 1-byte, boundary 8/9, 16, >16.

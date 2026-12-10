@@ -75,6 +75,10 @@ struct Config {
   /// keeps meeting pairs it may not merge. Matching against a finished dictionary
   /// always finds every token.
   bool long_token_trie = true;
+  /// Training reads at most this many bytes of the column, whatever
+  /// threshold_fraction allows, which bounds its time on a large chunk. The 64 MiB
+  /// default is above threshold_fraction's share of any column chunk under 400 MiB.
+  uint64_t max_training_bytes = uint64_t{64} << 20;
 
   static Config Dict12() { return Config{12, 0.15, 42}; }
   static Config Dict16() { return Config{16, 0.15, 42}; }
@@ -158,6 +162,12 @@ struct EncodeProfile {
 };
 
 /// Train a dictionary against (bytes, offsets) and greedily tokenize every row.
+///
+/// Memory, besides the input: 4 bytes per row for the training order and 4 for the
+/// row offsets, up to 2 bytes per input byte for the codes, and the dictionary, at
+/// most 1 MiB of tokens and its matcher. Training stops after max_training_bytes;
+/// tokenizing is one pass over the input. Allocation failure throws std::bad_alloc
+/// and malformed arguments std::invalid_argument; neither leaves partial output.
 /// `offsets` has length num_rows + 1; row i is bytes[offsets[i]..offsets[i+1]].
 Column Compress(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
                 size_t num_rows, const Config& cfg, EncodeProfile* profile = nullptr);

@@ -53,6 +53,9 @@ void ValidateConfig(const Config& cfg) {
       cfg.threshold_fraction > 1.0) {
     throw std::invalid_argument("OnPair threshold fraction must be in (0, 1]");
   }
+  if (cfg.max_training_bytes == 0) {
+    throw std::invalid_argument("OnPair training needs a positive byte budget");
+  }
 }
 
 void ValidateRows(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
@@ -614,10 +617,9 @@ class LongestPrefixMatcher {
 
 class DynamicThresholdController {
  public:
-  DynamicThresholdController(size_t capacity, size_t total_bytes, double scan_fraction)
+  DynamicThresholdController(size_t capacity, uint64_t scan_budget)
       : capacity_(capacity),
-        scan_budget_(
-            static_cast<size_t>(static_cast<double>(total_bytes) * scan_fraction)),
+        scan_budget_(static_cast<size_t>(scan_budget)),
         check_interval_(std::max<size_t>(capacity / 128, 64)),
         next_checkpoint_(check_interval_) {}
 
@@ -764,7 +766,11 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
           : LongestPrefixMatcher::New(!cfg.long_token_trie);
 
   size_t capacity = dict_capacity - lits.size();
-  DynamicThresholdController ctrl(capacity, total_bytes, cfg.threshold_fraction);
+  DynamicThresholdController ctrl(
+      capacity,
+      std::min<uint64_t>(static_cast<uint64_t>(static_cast<double>(total_bytes) *
+                                               cfg.threshold_fraction),
+                         cfg.max_training_bytes));
   uint8_t threshold = ctrl.get();
 
   std::vector<uint32_t> order(n);
