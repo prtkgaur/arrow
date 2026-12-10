@@ -1956,12 +1956,17 @@ std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encodin
             "DELTA_BYTE_ARRAY only supports BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY");
     }
   } else if (encoding == Encoding::PFOR) {
-    // The delta mode is a per-column option, so it is read off the properties
-    // rather than baked into the encoder. A caller with no properties to hand --
-    // the encoding tests, and MakeTypedEncoder's default -- gets the default.
+    // The delta mode and its layout are per-column options, so they are read off
+    // the properties rather than baked into the encoder. A caller with no
+    // properties, such as the encoding tests and MakeTypedEncoder's default, gets
+    // the defaults. The layout is a request: a column or vector it does not
+    // apply to is written sequentially.
     ::arrow::util::pfor::PforEncodeOptions options;
     if (properties != nullptr && descr != nullptr) {
       options.delta_enabled = properties->pfor_delta_enabled(descr->path());
+      if (properties->pfor_fastlanes_delta_enabled(descr->path())) {
+        options.packing_mode = ::arrow::util::pfor::PackingMode::kFastLanesDelta;
+      }
     }
     switch (type_num) {
       case Type::INT32:

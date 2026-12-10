@@ -617,6 +617,15 @@ Status DoMain(const std::string& out_dir) {
             MakeArrowPropertiesBuilder().enable_deprecated_int96_timestamps()->build();
         auto config_name = ::parquet::EncodingToString(encoding);
         RETURN_NOT_OK(write_sample(table, WriteConfig{config_name, w_props, a_props}));
+        if (encoding == Encoding::PFOR) {
+          auto fastlanes_builder = MakePropertiesBuilder();
+          fastlanes_builder.disable_dictionary()
+              ->encoding(encoding)
+              ->enable_pfor_fastlanes_delta_encoding();
+          RETURN_NOT_OK(
+              write_sample(table, WriteConfig{config_name + "_FASTLANES",
+                                              fastlanes_builder.build(), a_props}));
+        }
       }
     }
   }
