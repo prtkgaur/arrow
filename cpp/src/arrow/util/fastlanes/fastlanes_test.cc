@@ -219,4 +219,52 @@ TEST(FastLanesOrder, TransposeFollowsTheFileIndex) {
   ASSERT_EQ(back, file);
 }
 
+// ----------------------------------------------------------------------
+// The delta kernels
+
+namespace {
+
+// One block built from the layout's definition: random residuals at FL_ORDER
+// positions, a frame added to each, and every lane summed down its run in step
+// order from its own base. The values in file order are what a decoder must
+// produce.
+struct DeltaBlock {
+  explicit DeltaBlock(int bit_width)
+      : residuals(kBlockSize),
+        bases(kLanes),
+        values(kBlockSize),
+        packed(static_cast<size_t>(bit_width) * kLanes) {
+    std::mt19937 rng(40 + bit_width);
+    for (auto& r : residuals) r = rng() & LowBits(bit_width);
+    for (auto& b : bases) b = static_cast<uint32_t>(rng());
+    for (int lane = 0; lane < kLanes; ++lane) {
+      uint32_t acc = bases[lane];
+      for (int step = 0; step < kRows; ++step) {
+        acc += residuals[ChainRow(step) * kLanes + lane] + frame;
+        values[RunStart(lane) + step] = acc;
+      }
+    }
+    packed = ReferencePack(residuals, bit_width);
+  }
+
+  std::vector<uint32_t> residuals;
+  std::vector<uint32_t> bases;
+  std::vector<uint32_t> values;
+  std::vector<uint32_t> packed;
+  uint32_t frame = 5;
+};
+
+}  // namespace
+
+TEST(FastLanesDelta, PrefixSumAndUntransposeMatchesASumDownEachRun) {
+  for (uint8_t bit_width = 1; bit_width <= 32; ++bit_width) {
+    SCOPED_TRACE("width " + std::to_string(bit_width));
+    const DeltaBlock block(bit_width);
+    std::vector<uint32_t> grid(kBlockSize), out(kBlockSize);
+    UnpackBlock(bit_width, Bytes(block.packed), grid.data(), block.frame);
+    PrefixSumAndUntranspose(grid.data(), block.bases.data(), out.data());
+    ASSERT_EQ(out, block.values);
+  }
+}
+
 }  // namespace arrow::util::fastlanes

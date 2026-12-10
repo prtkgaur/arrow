@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "arrow/util/fastlanes/fastlanes_container_internal.h"
+#include "arrow/util/fastlanes/fastlanes_delta_internal.h"
 #include "arrow/util/logging.h"
 #include "arrow/util/macros.h"
 
@@ -82,6 +83,10 @@ void UnpackBlock(uint8_t bit_width, const uint8_t* packed, uint32_t* grid,
   } else {
     kUnpackWithFrame[bit_width](packed, grid, frame);
   }
+}
+
+void PrefixSumAndUntranspose(uint32_t* grid, const uint32_t* bases, uint32_t* out) {
+  detail::PrefixSumAndUntranspose(grid, bases, out);
 }
 
 }  // namespace arrow::util::fastlanes
