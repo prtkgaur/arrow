@@ -19,10 +19,15 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "arrow/util/cpu_info.h"
+#include "arrow/util/fastlanes/fastlanes_container_internal.h"
+#include "arrow/util/fastlanes/fastlanes_delta_internal.h"
+#include "arrow/util/fastlanes/fastlanes_dispatch_internal.h"
 #include "arrow/util/fastlanes/fastlanes_internal.h"
 #include "arrow/util/fastlanes/fastlanes_order_internal.h"
 
@@ -268,6 +273,78 @@ TEST(FastLanesDelta, FusedDecodeMatchesTheUnfusedDecodeAtEveryWidth) {
     ASSERT_EQ(unfused, block.values);
     ASSERT_EQ(fused, block.values);
   }
+}
+
+// ----------------------------------------------------------------------
+// The vector forms
+
+namespace {
+
+using ::arrow::internal::CpuInfo;
+
+// A target of the library's decode dispatch that this build compiled and this
+// processor runs.
+struct Target {
+  std::string name;
+  decltype(&UnpackBlockBaseline) unpack;
+  decltype(&PrefixSumAndUntransposeBaseline) prefix_sum_and_untranspose;
+  decltype(&FusedDecodeBaseline) fused_decode;
+};
+
+std::vector<Target> Targets() {
+  std::vector<Target> targets = {{"baseline", &UnpackBlockBaseline,
+                                  &PrefixSumAndUntransposeBaseline,
+                                  &FusedDecodeBaseline}};
+  [[maybe_unused]] const auto* cpu = CpuInfo::GetInstance();
+#if defined(ARROW_HAVE_RUNTIME_AVX2)
+  if (cpu->IsSupported(CpuInfo::AVX2)) {
+    targets.push_back(
+        {"AVX2", &UnpackBlockAvx2, &PrefixSumAndUntransposeAvx2, &FusedDecodeAvx2});
+  }
+#endif
+  return targets;
+}
+
+// Every target against the plain forms, which are the kernels' templates with
+// Arch void.
+template <int kBitWidth>
+void CheckTargetsAtWidth() {
+  SCOPED_TRACE("width " + std::to_string(kBitWidth));
+  const DeltaBlock block(kBitWidth);
+  const uint8_t* packed = Bytes(block.packed);
+  std::vector<uint32_t> plain_grid(kBlockSize), plain_out(kBlockSize);
+  detail::UnpackBlock<kBitWidth, /*kHasFrame=*/true>(packed, plain_grid.data(),
+                                                     block.frame);
+  std::vector<uint32_t> grid_copy(plain_grid);
+  detail::PrefixSumAndUntranspose(grid_copy.data(), block.bases.data(), plain_out.data());
+  std::vector<uint32_t> plain_fused(kBlockSize);
+  detail::FusedDecode<kBitWidth>(packed, block.frame, block.bases.data(),
+                                 plain_fused.data());
+  ASSERT_EQ(plain_out, block.values);
+  ASSERT_EQ(plain_fused, block.values);
+
+  for (const Target& target : Targets()) {
+    SCOPED_TRACE(target.name);
+    std::vector<uint32_t> grid(kBlockSize), out(kBlockSize);
+    target.unpack(kBitWidth, Bytes(block.packed), grid.data(), block.frame);
+    ASSERT_EQ(grid, plain_grid) << "unpack";
+    target.prefix_sum_and_untranspose(grid.data(), block.bases.data(), out.data());
+    ASSERT_EQ(out, plain_out) << "prefix sum and untranspose";
+    target.fused_decode(kBitWidth, Bytes(block.packed), block.frame, block.bases.data(),
+                        out.data());
+    ASSERT_EQ(out, plain_fused) << "fused decode";
+  }
+}
+
+template <int... I>
+void CheckTargets(std::integer_sequence<int, I...>) {
+  (CheckTargetsAtWidth<I + 1>(), ...);
+}
+
+}  // namespace
+
+TEST(FastLanesDispatch, VectorFormsMatchThePlainForms) {
+  CheckTargets(std::make_integer_sequence<int, 32>{});
 }
 
 }  // namespace arrow::util::fastlanes

@@ -127,8 +127,16 @@ add_arrow_test(threading-utility-test
                test_common.cc
                thread_pool_test.cc)
 
-add_arrow_test(pfor-test SOURCES pfor/pfor_test.cc)
-add_arrow_test(fastlanes-test SOURCES fastlanes/fastlanes_test.cc)
+add_arrow_test(pfor-test
+               SOURCES
+               pfor/pfor_test.cc
+               EXTRA_LINK_LIBS
+               ${ARROW_XSIMD})
+add_arrow_test(fastlanes-test
+               SOURCES
+               fastlanes/fastlanes_test.cc
+               EXTRA_LINK_LIBS
+               ${ARROW_XSIMD})
 
 add_arrow_benchmark(pfor/pfor_benchmark)
 

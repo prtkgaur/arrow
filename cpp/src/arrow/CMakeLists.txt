@@ -545,6 +545,7 @@ set(ARROW_UTIL_SRCS
     util/delimiting.cc
     util/dict_util.cc
     util/fastlanes/fastlanes.cc
+    util/fastlanes/fastlanes_baseline.cc
     util/fixed_width_internal.cc
     util/float16.cc
     util/formatting.cc
@@ -593,6 +594,9 @@ if(ARROW_CPU_FLAG STREQUAL "x86" AND ARROW_HAVE_RUNTIME_SSE4_2)
 endif()
 
 append_runtime_sve256_src(ARROW_UTIL_SRCS util/bpacking_simd_256.cc)
+
+# The FastLanes decode kernels' AVX2 target. SVE machines run the baseline target.
+append_runtime_avx2_src(ARROW_UTIL_SRCS util/fastlanes/fastlanes_simd.cc)
 
 if(ARROW_WITH_BROTLI)
   list(APPEND ARROW_UTIL_SRCS util/compression_brotli.cc)

@@ -15,9 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// The functions of the FastLanes module that the PFOR codec calls. Each takes
-// the bit width, 1 to 32, at run time, and the packed side is a byte pointer,
-// since a block sits wherever the vector before it ended.
+// The functions of the FastLanes module that the PFOR codec calls. Those that
+// pack or unpack take the bit width, 1 to 32, at run time, and the packed side
+// is a byte pointer, since a block sits wherever the vector before it ended.
+// Packing has only the plain form. The decode functions use the baseline build,
+// which uses NEON or SSE4.2 when Arrow is compiled for it, or AVX2 when runtime
+// dispatch selects it; see fastlanes_dispatch_internal.h.
 
 #pragma once
 
