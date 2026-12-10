@@ -128,6 +128,7 @@ add_arrow_test(threading-utility-test
                thread_pool_test.cc)
 
 add_arrow_test(pfor-test SOURCES pfor/pfor_test.cc)
+add_arrow_test(fastlanes-test SOURCES fastlanes/fastlanes_test.cc)
 
 add_arrow_benchmark(pfor/pfor_benchmark)
 
