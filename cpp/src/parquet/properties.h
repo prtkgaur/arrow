@@ -195,6 +195,10 @@ static constexpr bool DEFAULT_IS_PFOR_ENABLED = false;
 /// used. It is on wherever PFOR is, and this exists to turn it off for a column
 /// to skip the delta-cost estimate.
 static constexpr bool DEFAULT_IS_PFOR_DELTA_ENABLED = true;
+
+/// Storing PFOR's delta vectors in FastLanes' FL_ORDER is PFOR's packing mode 1,
+/// which a reader without the mode rejects, so writers must opt in.
+static constexpr bool DEFAULT_IS_PFOR_FASTLANES_DELTA_ENABLED = false;
 static constexpr SizeStatisticsLevel DEFAULT_SIZE_STATISTICS_LEVEL =
     SizeStatisticsLevel::PageAndColumnChunk;
 
@@ -252,14 +256,16 @@ struct PARQUET_EXPORT BloomFilterOptions {
 
 class PARQUET_EXPORT ColumnProperties {
  public:
-  ColumnProperties(Encoding::type encoding = DEFAULT_ENCODING,
-                   Compression::type codec = DEFAULT_COMPRESSION_TYPE,
-                   bool dictionary_enabled = DEFAULT_IS_DICTIONARY_ENABLED,
-                   bool statistics_enabled = DEFAULT_ARE_STATISTICS_ENABLED,
-                   size_t max_stats_size = DEFAULT_MAX_STATISTICS_SIZE,
-                   bool page_index_enabled = DEFAULT_IS_PAGE_INDEX_ENABLED,
-                   bool pfor_enabled = DEFAULT_IS_PFOR_ENABLED,
-                   bool pfor_delta_enabled = DEFAULT_IS_PFOR_DELTA_ENABLED)
+  ColumnProperties(
+      Encoding::type encoding = DEFAULT_ENCODING,
+      Compression::type codec = DEFAULT_COMPRESSION_TYPE,
+      bool dictionary_enabled = DEFAULT_IS_DICTIONARY_ENABLED,
+      bool statistics_enabled = DEFAULT_ARE_STATISTICS_ENABLED,
+      size_t max_stats_size = DEFAULT_MAX_STATISTICS_SIZE,
+      bool page_index_enabled = DEFAULT_IS_PAGE_INDEX_ENABLED,
+      bool pfor_enabled = DEFAULT_IS_PFOR_ENABLED,
+      bool pfor_delta_enabled = DEFAULT_IS_PFOR_DELTA_ENABLED,
+      bool pfor_fastlanes_delta_enabled = DEFAULT_IS_PFOR_FASTLANES_DELTA_ENABLED)
       : encoding_(encoding),
         codec_(codec),
         dictionary_enabled_(dictionary_enabled),
@@ -267,7 +273,8 @@ class PARQUET_EXPORT ColumnProperties {
         max_stats_size_(max_stats_size),
         page_index_enabled_(page_index_enabled),
         pfor_enabled_(pfor_enabled),
-        pfor_delta_enabled_(pfor_delta_enabled) {}
+        pfor_delta_enabled_(pfor_delta_enabled),
+        pfor_fastlanes_delta_enabled_(pfor_fastlanes_delta_enabled) {}
 
   void set_encoding(Encoding::type encoding) { encoding_ = encoding; }
 
@@ -304,6 +311,10 @@ class PARQUET_EXPORT ColumnProperties {
 
   void set_pfor_delta_enabled(bool pfor_delta_enabled) {
     pfor_delta_enabled_ = pfor_delta_enabled;
+  }
+
+  void set_pfor_fastlanes_delta_enabled(bool pfor_fastlanes_delta_enabled) {
+    pfor_fastlanes_delta_enabled_ = pfor_fastlanes_delta_enabled;
   }
 
   void set_bloom_filter_options(const BloomFilterOptions& bloom_filter_options) {
@@ -344,6 +355,8 @@ class PARQUET_EXPORT ColumnProperties {
 
   bool pfor_delta_enabled() const { return pfor_delta_enabled_; }
 
+  bool pfor_fastlanes_delta_enabled() const { return pfor_fastlanes_delta_enabled_; }
+
   std::optional<BloomFilterOptions> bloom_filter_options() const {
     return bloom_filter_options_;
   }
@@ -360,6 +373,7 @@ class PARQUET_EXPORT ColumnProperties {
   bool page_index_enabled_;
   bool pfor_enabled_;
   bool pfor_delta_enabled_;
+  bool pfor_fastlanes_delta_enabled_;
   std::optional<BloomFilterOptions> bloom_filter_options_;
 };
 
@@ -1001,6 +1015,56 @@ class PARQUET_EXPORT WriterProperties {
       return this->disable_pfor_delta_encoding(path->ToDotString());
     }
 
+    /// \brief EXPERIMENTAL: Store PFOR's delta vectors in FastLanes' FL_ORDER.
+    ///
+    /// A reader decodes a vector stored this way with one running sum per lane
+    /// instead of one for the whole vector.
+    /// The vectors that qualify are full blocks of 1024 INT32 values; every other
+    /// vector is written as before. Each such vector carries 31 more base values,
+    /// so the page is larger by up to 124 bytes per vector, and the cost model
+    /// weighs that against the delta mode's saving.
+    ///
+    /// Default disabled. The layout is PFOR's packing mode 1, recorded in the
+    /// header of every INT32 page of a PFOR column with the delta mode on and the
+    /// default 1024-value vectors, including a page with no vector that
+    /// qualifies. A reader without the mode rejects such a page rather than
+    /// misread it. Has no effect on INT64 columns, on a column that is not
+    /// written with PFOR, or on one that has the delta mode off.
+    Builder* enable_pfor_fastlanes_delta_encoding() {
+      default_column_properties_.set_pfor_fastlanes_delta_enabled(true);
+      return this;
+    }
+
+    /// \brief Write PFOR's delta vectors sequentially, which is the default.
+    Builder* disable_pfor_fastlanes_delta_encoding() {
+      default_column_properties_.set_pfor_fastlanes_delta_enabled(false);
+      return this;
+    }
+
+    /// \brief Store the delta vectors of the column at `path` in FL_ORDER.
+    Builder* enable_pfor_fastlanes_delta_encoding(const std::string& path) {
+      pfor_fastlanes_delta_enabled_[path] = true;
+      return this;
+    }
+
+    /// \brief Store the delta vectors of the column at `path` in FL_ORDER.
+    Builder* enable_pfor_fastlanes_delta_encoding(
+        const std::shared_ptr<schema::ColumnPath>& path) {
+      return this->enable_pfor_fastlanes_delta_encoding(path->ToDotString());
+    }
+
+    /// \brief Write the delta vectors of the column at `path` sequentially.
+    Builder* disable_pfor_fastlanes_delta_encoding(const std::string& path) {
+      pfor_fastlanes_delta_enabled_[path] = false;
+      return this;
+    }
+
+    /// \brief Write the delta vectors of the column at `path` sequentially.
+    Builder* disable_pfor_fastlanes_delta_encoding(
+        const std::shared_ptr<schema::ColumnPath>& path) {
+      return this->disable_pfor_fastlanes_delta_encoding(path->ToDotString());
+    }
+
     /// \brief Set the level to write size statistics for all columns. Default is
     /// PageAndColumnChunk.
     ///
@@ -1042,6 +1106,8 @@ class PARQUET_EXPORT WriterProperties {
         get(item.first).set_pfor_enabled(item.second);
       for (const auto& item : pfor_delta_enabled_)
         get(item.first).set_pfor_delta_enabled(item.second);
+      for (const auto& item : pfor_fastlanes_delta_enabled_)
+        get(item.first).set_pfor_fastlanes_delta_enabled(item.second);
       for (const auto& item : bloom_filter_options_) {
         const auto& bloom_filter_options = item.second;
         if (bloom_filter_options.ndv.has_value()) {
@@ -1115,6 +1181,7 @@ class PARQUET_EXPORT WriterProperties {
     std::unordered_map<std::string, bool> page_index_enabled_;
     std::unordered_map<std::string, bool> pfor_enabled_;
     std::unordered_map<std::string, bool> pfor_delta_enabled_;
+    std::unordered_map<std::string, bool> pfor_fastlanes_delta_enabled_;
     std::unordered_map<std::string, BloomFilterOptions> bloom_filter_options_;
 
     bool content_defined_chunking_enabled_;
@@ -1239,6 +1306,13 @@ class PARQUET_EXPORT WriterProperties {
   /// \brief Whether PFOR may difference the column at `path` before packing it.
   bool pfor_delta_enabled(const std::shared_ptr<schema::ColumnPath>& path) const {
     return column_properties(path).pfor_delta_enabled();
+  }
+
+  /// \brief Whether PFOR stores the delta vectors of the column at `path` in
+  /// FL_ORDER.
+  bool pfor_fastlanes_delta_enabled(
+      const std::shared_ptr<schema::ColumnPath>& path) const {
+    return column_properties(path).pfor_fastlanes_delta_enabled();
   }
 
   // Return whether bloom filter is enabled for any column.

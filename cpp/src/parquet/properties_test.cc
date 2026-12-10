@@ -456,6 +456,32 @@ TEST(TestWriterProperties, PforDeltaDisabledStillBuildsWithPfor) {
   ASSERT_FALSE(props->pfor_delta_enabled(ColumnPath::FromDotString("a")));
 }
 
+// A reader without packing mode 1 rejects a page that uses it, so the option is
+// off until a writer asks for it.
+TEST(TestWriterProperties, PforFastLanesDeltaDisabledByDefault) {
+  auto props = WriterProperties::Builder().build();
+
+  ASSERT_FALSE(props->pfor_fastlanes_delta_enabled(ColumnPath::FromDotString("a")));
+}
+
+TEST(TestWriterProperties, PforFastLanesDeltaCanBeEnabledForOneColumn) {
+  auto props =
+      WriterProperties::Builder().enable_pfor_fastlanes_delta_encoding("a")->build();
+
+  ASSERT_TRUE(props->pfor_fastlanes_delta_enabled(ColumnPath::FromDotString("a")));
+  ASSERT_FALSE(props->pfor_fastlanes_delta_enabled(ColumnPath::FromDotString("b")));
+}
+
+TEST(TestWriterProperties, PforFastLanesDeltaPerColumnDisableOverridesGlobalEnable) {
+  auto props = WriterProperties::Builder()
+                   .enable_pfor_fastlanes_delta_encoding()
+                   ->disable_pfor_fastlanes_delta_encoding("a")
+                   ->build();
+
+  ASSERT_FALSE(props->pfor_fastlanes_delta_enabled(ColumnPath::FromDotString("a")));
+  ASSERT_TRUE(props->pfor_fastlanes_delta_enabled(ColumnPath::FromDotString("b")));
+}
+
 struct WriterPropertiesTestCase {
   WriterPropertiesTestCase(std::shared_ptr<WriterProperties> props, std::string label)
       : properties(std::move(props)), label(std::move(label)) {}

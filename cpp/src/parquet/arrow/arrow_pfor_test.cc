@@ -213,6 +213,38 @@ TEST_F(ParquetPforEncodingTest, MixedTypesWithInt32Int64) {
   ASSERT_NO_FATAL_FAILURE(::arrow::AssertTablesEqual(*table, *result));
 }
 
+// Delta vectors in FL_ORDER need whole blocks of INT32 values, so the column is
+// three blocks and a tail. The INT64 column is written sequentially.
+TEST_F(ParquetPforEncodingTest, FastLanesDeltaRoundTrip) {
+  std::vector<int32_t> narrow;
+  std::vector<int64_t> wide;
+  int32_t x = 1000;
+  for (int i = 0; i < 3 * 1024 + 100; ++i) {
+    x += (i * 37) % 11;
+    narrow.push_back(x);
+    wide.push_back(static_cast<int64_t>(x) * 3);
+  }
+  std::shared_ptr<::arrow::Array> narrow_array, wide_array;
+  ::arrow::ArrayFromVector<::arrow::Int32Type>(narrow, &narrow_array);
+  ::arrow::ArrayFromVector<::arrow::Int64Type>(wide, &wide_array);
+  auto table = Table::Make(::arrow::schema({::arrow::field("narrow", ::arrow::int32()),
+                                            ::arrow::field("wide", ::arrow::int64())}),
+                           {std::make_shared<ChunkedArray>(narrow_array),
+                            std::make_shared<ChunkedArray>(wide_array)});
+
+  auto writer_props = WriterProperties::Builder()
+                          .disable_dictionary()
+                          ->enable_pfor_encoding()
+                          ->enable_pfor_fastlanes_delta_encoding()
+                          ->encoding(Encoding::PFOR)
+                          ->build();
+  std::shared_ptr<Table> result;
+  std::shared_ptr<Buffer> file;
+  WriteAndReadBack(table, table->num_rows(), &result, writer_props, &file);
+
+  ASSERT_NO_FATAL_FAILURE(AssertAllColumnsUse(file, Encoding::PFOR));
+  ASSERT_NO_FATAL_FAILURE(::arrow::AssertTablesEqual(*table, *result));
+}
 // A tight cluster far from zero, so the frame of reference carries the
 // magnitude and the bit-packed payload carries only the spread.
 TEST_F(ParquetPforEncodingTest, ClusteredValuesFarFromZero) {
