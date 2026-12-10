@@ -438,7 +438,11 @@ Encodings
   writer may store the differences between neighboring values of a vector
   instead of the values, when that is smaller;
   :func:`WriterProperties::Builder::disable_pfor_delta_encoding` turns this off.
-  This reader decodes both forms.
+  For INT32 columns,
+  :func:`WriterProperties::Builder::enable_pfor_fastlanes_delta_encoding` stores
+  full 1024-value delta vectors in the FastLanes layout instead, which costs up
+  to 124 bytes more per vector; it is off by default, and a reader that does
+  not know the layout rejects the page. This reader decodes every form.
 
 Types
 -----
