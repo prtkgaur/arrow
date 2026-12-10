@@ -280,6 +280,53 @@ void ValidateRejectedInputs() {
   }
 }
 
+// An enum column: each value trains into one token, and the letters and merge steps it
+// was built from go unused. The search must store only the used tokens, at the width
+// they need, and decode the same bytes; plain Compress keeps every token by default.
+void PruneUnusedTokensTest() {
+  const char* values[] = {"AUTOMOBILE", "BUILDING", "FURNITURE", "HOUSEHOLD",
+                          "MACHINERY"};
+  std::vector<uint8_t> bytes;
+  std::vector<uint32_t> offsets{0};
+  uint64_t x = 7;
+  for (size_t i = 0; i < 20000; ++i) {
+    x = x * 6364136223846793005ull + 1442695040888963407ull;
+    const char* v = values[(x >> 33) % 5];
+    bytes.insert(bytes.end(), v, v + std::strlen(v));
+    offsets.push_back(static_cast<uint32_t>(bytes.size()));
+  }
+  const size_t n = offsets.size() - 1;
+  const op::Column col =
+      op::CompressAuto(bytes.data(), bytes.size(), offsets.data(), n, {});
+  std::vector<uint8_t> used(col.dict.num_tokens(), 0);
+  for (uint16_t c : col.codes) used[c] = 1;
+  if (std::find(used.begin(), used.end(), 0) != used.end()) {
+    std::printf("  FAIL %-22s: the searched column keeps an unused token\n",
+                "prune unused");
+    ++g_failures;
+  }
+  if (col.dict.num_tokens() != 5 || op::CodeWidth(col.dict.num_tokens()) != 3) {
+    std::printf("  FAIL %-22s: %zu tokens, expected the 5 values at 3 bits\n",
+                "prune unused", col.dict.num_tokens());
+    ++g_failures;
+  }
+  std::vector<uint8_t> out(bytes.size() + op::kDecodePadding);
+  const size_t w = op::DecompressInto(col, out.data(), out.size());
+  if (w != bytes.size() || std::memcmp(out.data(), bytes.data(), w) != 0) {
+    std::printf("  FAIL %-22s: pruned column decodes the wrong bytes\n", "prune unused");
+    ++g_failures;
+  }
+  op::Config cfg;
+  cfg.max_dict_bits = 12;
+  cfg.prune_absent_literals = true;
+  const op::Column kept =
+      op::Compress(bytes.data(), bytes.size(), offsets.data(), n, cfg);
+  if (kept.dict.num_tokens() <= col.dict.num_tokens()) {
+    std::printf("  FAIL %-22s: Compress pruned with the option off\n", "prune default");
+    ++g_failures;
+  }
+}
+
 // Output buffers from the contract's size, the decoded bytes plus kDecodePadding, down
 // to nothing, through the strided view at every width and at stream lengths around the
 // group sizes. Each call must either decode the right bytes or reject the buffer, and
@@ -382,6 +429,7 @@ void LongTokenCapTest() {
 int main() {
   std::printf("OnPair C++ port roundtrip tests\n");
   ValidateRejectedInputs();
+  PruneUnusedTokensTest();
   TightOutputTest();
   LongTokenCapTest();
 

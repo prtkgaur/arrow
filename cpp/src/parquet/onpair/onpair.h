@@ -238,6 +238,18 @@ size_t DecompressPackedRange(const StridedDictionary& dict, const uint8_t* packe
                              size_t packed_size, size_t first_code, size_t ncodes,
                              size_t bits, uint8_t* out, size_t out_capacity);
 
+// Dictionary-budget selection: train a few budgets and keep the one whose dictionary and
+// code stream take the fewest bytes.
+
+/// One trained dictionary-budget candidate.
+struct BudgetCandidate {
+  uint8_t budget = 0;      ///< Config::max_dict_bits used for this candidate
+  uint8_t code_width = 0;  ///< bits per stored code, ceil(log2(num_tokens))
+  uint32_t num_tokens = 0;
+  uint64_t num_codes = 0;
+  uint64_t stored_bytes = 0;  ///< VaryingStoredBytes of the candidate, pruned as stored
+};
+
 /// Bits per stored code for a dictionary of `num_tokens` tokens: ceil(log2), at
 /// least 1.
 ///
@@ -245,6 +257,59 @@ size_t DecompressPackedRange(const StridedDictionary& dict, const uint8_t* packe
 /// written, and the two differ on every column whose training saturates below its
 /// cap -- an enum trained at budget 16 still writes 6-bit codes.
 uint8_t CodeWidth(size_t num_tokens);
+
+/// Bytes of one candidate's dictionary blob, its offset array and its bit-packed code
+/// stream.
+///
+/// This is an estimate, not a page size. A real frame also carries each row's code
+/// count, the row index and headers. The headers are the same for every candidate,
+/// but the code counts and the index follow the number of codes per row and so vary
+/// with the budget; the selection leaves them out. Anything that reports a
+/// compression ratio has to add them.
+uint64_t VaryingStoredBytes(const CompactDictionary& dict, uint64_t num_codes);
+inline uint64_t VaryingStoredBytes(const Column& col) {
+  return VaryingStoredBytes(col.dict, col.codes.size());
+}
+
+/// Which dictionary budgets to train.
+struct BudgetSearchOptions {
+  /// Budgets to train, each in the legal 8..16. A 12-bit and a 16-bit dictionary,
+  /// each pruned to the tokens its codes use and packed at the width that leaves,
+  /// cover most columns: on 40 measured columns the smaller of the two was a median
+  /// 0% and at most 12% larger than the smallest of all nine budgets.
+  std::vector<uint8_t> budgets = {12, 16};
+
+  /// Everything except the budget. `base.max_dict_bits` is set for each candidate.
+  ///
+  /// Absent literals are pruned because 256 mandatory literals fill an 8-bit budget
+  /// and leave no code for a pair. Unused tokens are pruned after tokenizing, and each
+  /// candidate is measured as it would be stored, so the search compares pruned sizes.
+  Config base = Config{/*max_dict_bits=*/12, /*threshold_fraction=*/0.15, /*seed=*/42,
+                       /*prune_absent_literals=*/true, /*prune_unused_tokens=*/true};
+};
+
+/// The candidates and the choice, for logging and tests.
+struct SelectionReport {
+  /// One entry per budget of BudgetSearchOptions::budgets, in that order.
+  std::vector<BudgetCandidate> candidates;
+  size_t chosen = 0;  ///< index into `candidates`
+  /// Distinct dictionaries among the candidates. Every budget is trained; this is fewer
+  /// than the candidate count when two budgets train to the same dictionary, which
+  /// happens whenever the trainer saturates below the smaller budget. A duplicate reuses
+  /// the first one's measurements instead of being tokenized again.
+  size_t distinct_dictionaries = 0;
+  double encode_s = 0;  ///< whole call, both passes
+};
+
+/// Train each requested budget and return the column of the candidate with the
+/// smallest VaryingStoredBytes, the narrower budget on a tie.
+///
+/// The first pass trains and tokenizes each candidate to measure it. The selected
+/// budget is then trained and encoded again by Compress, to avoid retaining every
+/// candidate's code stream, so n budgets cost n + 1 training passes.
+Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
+                    size_t num_rows, const BudgetSearchOptions& opts,
+                    SelectionReport* report = nullptr);
 
 /// The column with only the tokens its codes use, renumbered in their original order,
 /// so a dictionary of n used tokens takes CodeWidth(n)-bit codes. Lossless: decoding

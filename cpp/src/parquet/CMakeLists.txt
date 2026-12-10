@@ -484,10 +484,12 @@ if(ARROW_BUILD_TESTS OR ARROW_BUILD_BENCHMARKS)
 endif()
 
 if(ARROW_BUILD_TESTS)
+  add_executable(parquet-onpair-compress-auto-test onpair/compress_auto_test.cc)
   add_executable(parquet-onpair-narrow-budget-test onpair/narrow_budget_test.cc)
   add_executable(parquet-onpair-onpair-test onpair/onpair_test_standalone.cc)
 
   set(PARQUET_ONPAIR_TEST_TARGETS
+      parquet-onpair-compress-auto-test
       parquet-onpair-narrow-budget-test
       parquet-onpair-onpair-test)
   foreach(_onpair_target ${PARQUET_ONPAIR_TEST_TARGETS})

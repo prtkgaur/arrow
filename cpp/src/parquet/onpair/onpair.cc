@@ -1523,11 +1523,116 @@ size_t BitsFor(uint64_t x) {
   return x == 0 ? 0 : 64 - static_cast<size_t>(__builtin_clzll(x));
 }
 
+size_t PackedBytes(uint64_t n, size_t bits) {
+  return static_cast<size_t>((n * bits + 7) / 8);
+}
+
 }  // namespace
 
 uint8_t CodeWidth(size_t num_tokens) {
   if (num_tokens <= 1) return 1;
   return static_cast<uint8_t>(BitsFor(static_cast<uint64_t>(num_tokens - 1)));
+}
+
+uint64_t VaryingStoredBytes(const CompactDictionary& dict, uint64_t num_codes) {
+  const uint64_t blob = dict.logical_bytes();
+  // The offset array is bit-packed at the width the blob's own size needs, the same
+  // way a stored dictionary would carry it; a fixed u32 per offset would charge a
+  // 16-bit dictionary 260 KiB it does not need and bias selection toward narrow
+  // budgets for a reason that is an artifact of this function.
+  const uint64_t offsets =
+      PackedBytes(dict.offsets.size(), std::max<size_t>(1, BitsFor(blob)));
+  const uint64_t codes = PackedBytes(num_codes, CodeWidth(dict.num_tokens()));
+  return blob + offsets + codes;
+}
+
+Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
+                    size_t num_rows, const BudgetSearchOptions& opts,
+                    SelectionReport* report) {
+  ValidateRows(bytes, bytes_len, offsets, num_rows);
+  if (!std::isfinite(opts.base.threshold_fraction) ||
+      opts.base.threshold_fraction <= 0.0 || opts.base.threshold_fraction > 1.0) {
+    throw std::invalid_argument("OnPair threshold fraction must be in (0, 1]");
+  }
+  if (opts.budgets.empty()) {
+    throw std::invalid_argument("OnPair needs at least one dictionary budget");
+  }
+  const auto started = std::chrono::steady_clock::now();
+
+  std::vector<BudgetCandidate> cands;
+  cands.reserve(opts.budgets.size());
+  // Retain dictionaries to recognize candidates that train to the same result.
+  // This is much cheaper than retaining every candidate's code stream.
+  std::vector<CompactDictionary> dicts;
+  size_t distinct = 0;
+
+  for (const uint8_t b : opts.budgets) {
+    Config cfg = opts.base;
+    cfg.max_dict_bits = b;
+    ValidateConfig(cfg);
+    TrainResult tr = Train(bytes, offsets, num_rows, cfg, nullptr);
+
+    // Different budgets can train to the same dictionary. Detect equality because
+    // the threshold controller may take different paths to the same result.
+    // Tokenization is a pure function of the dictionary, so duplicates reuse the
+    // first candidate's measurements.
+    size_t twin = dicts.size();
+    for (size_t i = 0; i < dicts.size(); ++i) {
+      if (dicts[i].offsets == tr.dict.offsets && dicts[i].bytes == tr.dict.bytes) {
+        twin = i;
+        break;
+      }
+    }
+
+    BudgetCandidate cand;
+    cand.budget = b;
+    cand.num_tokens = static_cast<uint32_t>(tr.dict.num_tokens());
+    cand.code_width = CodeWidth(tr.dict.num_tokens());
+    if (twin != dicts.size()) {
+      cand.num_tokens = cands[twin].num_tokens;
+      cand.code_width = cands[twin].code_width;
+      cand.num_codes = cands[twin].num_codes;
+      cand.stored_bytes = cands[twin].stored_bytes;
+    } else {
+      ++distinct;
+      Column measured;
+      measured.dict = tr.dict;
+      EncodeStrings(bytes, offsets, num_rows, tr.lpm, &measured.codes,
+                    &measured.row_offsets);
+      // Measure the candidate as Compress will store it.
+      if (opts.base.prune_unused_tokens)
+        measured = PruneUnusedTokens(std::move(measured));
+      cand.num_tokens = static_cast<uint32_t>(measured.dict.num_tokens());
+      cand.code_width = CodeWidth(measured.dict.num_tokens());
+      cand.num_codes = measured.codes.size();
+      cand.stored_bytes = VaryingStoredBytes(measured.dict, cand.num_codes);
+    }
+    dicts.push_back(std::move(tr.dict));
+    cands.push_back(cand);
+  }
+
+  size_t chosen = 0;
+  for (size_t i = 1; i < cands.size(); ++i) {
+    const BudgetCandidate& a = cands[i];
+    const BudgetCandidate& c = cands[chosen];
+    if (a.stored_bytes < c.stored_bytes ||
+        (a.stored_bytes == c.stored_bytes && a.budget < c.budget)) {
+      chosen = i;
+    }
+  }
+
+  Config winner = opts.base;
+  winner.max_dict_bits = cands[chosen].budget;
+  Column col = Compress(bytes, bytes_len, offsets, num_rows, winner, nullptr);
+
+  if (report != nullptr) {
+    report->candidates = std::move(cands);
+    report->chosen = chosen;
+    report->distinct_dictionaries = distinct;
+    report->encode_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  }
+  return col;
 }
 
 }  // namespace parquet::onpair
