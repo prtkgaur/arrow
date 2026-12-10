@@ -276,6 +276,7 @@ util_tests = {
     'arrow-encoding-utility-test': {'sources': ['alp/alp_test.cc']},
     'arrow-crc32-test': {'sources': ['crc32_test.cc']},
     'arrow-pfor-test': {'sources': ['pfor/pfor_test.cc']},
+    'arrow-fastlanes-test': {'sources': ['fastlanes/fastlanes_test.cc']},
 }
 
 foreach key, val : util_tests
