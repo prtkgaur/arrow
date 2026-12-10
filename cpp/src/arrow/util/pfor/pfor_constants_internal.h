@@ -53,9 +53,30 @@ class PforConstants {
   static constexpr int64_t kHeaderSize =
       sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint8_t) + sizeof(int32_t);
 
-  /// Packing mode: FOR + bit-packing (currently the only mode).
-  static constexpr uint8_t kPackingModeForBitPack = 0;
+  /// Lane bases an FL_ORDER delta vector stores after its start value: one for
+  /// each lane of the FastLanes container but the first, whose base is the start
+  /// value.
+  static constexpr int kStoredLaneBases = 31;
 };
+
+/// \brief How a page lays out its delta vectors, recorded in the page header.
+///
+/// One byte per page, not per vector: a reader that does not implement a layout
+/// can reject the page up front instead of misreading it.
+enum class PackingMode : uint8_t {
+  /// Frame of reference plus a sequential little-endian bit-packed stream, the
+  /// sequential layout of the PFOR specification.
+  kForBitPack = 0,
+
+  /// FL_ORDER delta vectors; see pfor_internal.h.
+  kFastLanesDelta = 1,
+};
+
+/// \brief Whether `mode` names a layout this build can read and write.
+inline bool IsSupportedPackingMode(uint8_t mode) {
+  return mode == static_cast<uint8_t>(PackingMode::kForBitPack) ||
+         mode == static_cast<uint8_t>(PackingMode::kFastLanesDelta);
+}
 
 /// \brief Type traits for PFOR integer types
 template <typename T>
