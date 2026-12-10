@@ -16,6 +16,7 @@
 // under the License.
 
 #include "parquet/onpair/onpair.h"
+#include "parquet/onpair/onpair_page.h"
 
 #include <algorithm>
 #include <array>
@@ -1523,10 +1524,6 @@ size_t BitsFor(uint64_t x) {
   return x == 0 ? 0 : 64 - static_cast<size_t>(__builtin_clzll(x));
 }
 
-size_t PackedBytes(uint64_t n, size_t bits) {
-  return static_cast<size_t>((n * bits + 7) / 8);
-}
-
 }  // namespace
 
 uint8_t CodeWidth(size_t num_tokens) {
@@ -1534,16 +1531,8 @@ uint8_t CodeWidth(size_t num_tokens) {
   return static_cast<uint8_t>(BitsFor(static_cast<uint64_t>(num_tokens - 1)));
 }
 
-uint64_t VaryingStoredBytes(const CompactDictionary& dict, uint64_t num_codes) {
-  const uint64_t blob = dict.logical_bytes();
-  // The offset array is bit-packed at the width the blob's own size needs, the same
-  // way a stored dictionary would carry it; a fixed u32 per offset would charge a
-  // 16-bit dictionary 260 KiB it does not need and bias selection toward narrow
-  // budgets for a reason that is an artifact of this function.
-  const uint64_t offsets =
-      PackedBytes(dict.offsets.size(), std::max<size_t>(1, BitsFor(blob)));
-  const uint64_t codes = PackedBytes(num_codes, CodeWidth(dict.num_tokens()));
-  return blob + offsets + codes;
+uint64_t ChunkStoredBytes(const Column& col) {
+  return SerializedDictionaryBytes(col.dict) + EncodedPageBytes(col, 0, col.num_rows());
 }
 
 Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
@@ -1605,7 +1594,7 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
       cand.num_tokens = static_cast<uint32_t>(measured.dict.num_tokens());
       cand.code_width = CodeWidth(measured.dict.num_tokens());
       cand.num_codes = measured.codes.size();
-      cand.stored_bytes = VaryingStoredBytes(measured.dict, cand.num_codes);
+      cand.stored_bytes = ChunkStoredBytes(measured);
     }
     dicts.push_back(std::move(tr.dict));
     cands.push_back(cand);

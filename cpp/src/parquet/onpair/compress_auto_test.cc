@@ -92,7 +92,7 @@ void TestReportMatchesColumn(const Rows& r) {
   for (const auto& o : rep.candidates) {
     Check(o.stored_bytes >= c.stored_bytes, "the chosen candidate is the smallest");
   }
-  Check(c.stored_bytes == op::VaryingStoredBytes(col),
+  Check(c.stored_bytes == op::ChunkStoredBytes(col),
         "the chosen candidate's size is the returned column's");
   Check(rep.distinct_dictionaries <= rep.candidates.size(),
         "deduplication cannot train extra candidates");
@@ -115,8 +115,8 @@ void TestSingleRungLadder(const Rows& r) {
   Check(rep.candidates.size() == 1, "a single budget trains one candidate");
   Check(via_auto.dict.bytes == direct.dict.bytes && via_auto.codes == direct.codes,
         "a single budget equals Compress at that budget");
-  Check(rep.candidates[0].stored_bytes == op::VaryingStoredBytes(direct),
-        "the default stored size is VaryingStoredBytes of that column");
+  Check(rep.candidates[0].stored_bytes == op::ChunkStoredBytes(direct),
+        "the default stored size is ChunkStoredBytes of that column");
 }
 
 void TestBudgetsAreChecked(const Rows& r) {

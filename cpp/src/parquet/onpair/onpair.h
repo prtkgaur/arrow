@@ -238,8 +238,8 @@ size_t DecompressPackedRange(const StridedDictionary& dict, const uint8_t* packe
                              size_t packed_size, size_t first_code, size_t ncodes,
                              size_t bits, uint8_t* out, size_t out_capacity);
 
-// Dictionary-budget selection: train a few budgets and keep the one whose dictionary and
-// code stream take the fewest bytes.
+// Dictionary-budget selection: train a few budgets and keep the one that stores the
+// column in the fewest bytes.
 
 /// One trained dictionary-budget candidate.
 struct BudgetCandidate {
@@ -247,7 +247,7 @@ struct BudgetCandidate {
   uint8_t code_width = 0;  ///< bits per stored code, ceil(log2(num_tokens))
   uint32_t num_tokens = 0;
   uint64_t num_codes = 0;
-  uint64_t stored_bytes = 0;  ///< VaryingStoredBytes of the candidate, pruned as stored
+  uint64_t stored_bytes = 0;  ///< ChunkStoredBytes of the candidate, pruned as stored
 };
 
 /// Bits per stored code for a dictionary of `num_tokens` tokens: ceil(log2), at
@@ -258,25 +258,19 @@ struct BudgetCandidate {
 /// cap -- an enum trained at budget 16 still writes 6-bit codes.
 uint8_t CodeWidth(size_t num_tokens);
 
-/// Bytes of one candidate's dictionary blob, its offset array and its bit-packed code
-/// stream.
-///
-/// This is an estimate, not a page size. A real frame also carries each row's code
-/// count, the row index and headers. The headers are the same for every candidate,
-/// but the code counts and the index follow the number of codes per row and so vary
-/// with the budget; the selection leaves them out. Anything that reports a
-/// compression ratio has to add them.
-uint64_t VaryingStoredBytes(const CompactDictionary& dict, uint64_t num_codes);
-inline uint64_t VaryingStoredBytes(const Column& col) {
-  return VaryingStoredBytes(col.dict, col.codes.size());
-}
+/// Stored bytes of the column as one dictionary page and one data page in the format
+/// of OnPairFormat.md: the dictionary, every value's code count, the row index and
+/// the codes, with both headers. A writer that cuts the column into several pages
+/// stores somewhat more, a header per page and counts and index entries whose widths
+/// follow each page's own values; the difference is small next to the codes and much
+/// the same for every candidate. Parquet's own page headers are not counted.
+uint64_t ChunkStoredBytes(const Column& col);
 
 /// Which dictionary budgets to train.
 struct BudgetSearchOptions {
   /// Budgets to train, each in the legal 8..16. A 12-bit and a 16-bit dictionary,
   /// each pruned to the tokens its codes use and packed at the width that leaves,
-  /// cover most columns: on 40 measured columns the smaller of the two was a median
-  /// 0% and at most 12% larger than the smallest of all nine budgets.
+  /// store most columns about as small as the best of all nine budgets.
   std::vector<uint8_t> budgets = {12, 16};
 
   /// Everything except the budget. `base.max_dict_bits` is set for each candidate.
@@ -302,7 +296,7 @@ struct SelectionReport {
 };
 
 /// Train each requested budget and return the column of the candidate with the
-/// smallest VaryingStoredBytes, the narrower budget on a tie.
+/// smallest ChunkStoredBytes, the narrower budget on a tie.
 ///
 /// The first pass trains and tokenizes each candidate to measure it. The selected
 /// budget is then trained and encoded again by Compress, to avoid retaining every
