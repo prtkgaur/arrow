@@ -382,6 +382,38 @@ TEST(TestWriterProperties, PforDeltaDisabledStillBuildsWithPfor) {
             props->pfor_options(ColumnPath::FromDotString("a")).delta_mode);
 }
 
+// A reader without packing mode 1 rejects a page that uses it, so FastLanes
+// delta mode is selected explicitly per column or globally.
+TEST(TestWriterProperties, PforFastLanesDeltaNotDefault) {
+  auto props = WriterProperties::Builder().build();
+
+  ASSERT_EQ(PforDeltaMode::kSequential,
+            props->pfor_options(ColumnPath::FromDotString("a")).delta_mode);
+}
+
+TEST(TestWriterProperties, PforFastLanesDeltaCanBeEnabledForOneColumn) {
+  auto props = WriterProperties::Builder()
+                   .pfor_options("a", PforOptions{PforDeltaMode::kFastLanes})
+                   ->build();
+
+  ASSERT_EQ(PforDeltaMode::kFastLanes,
+            props->pfor_options(ColumnPath::FromDotString("a")).delta_mode);
+  ASSERT_EQ(PforDeltaMode::kSequential,
+            props->pfor_options(ColumnPath::FromDotString("b")).delta_mode);
+}
+
+TEST(TestWriterProperties, PforFastLanesDeltaPerColumnOverridesGlobal) {
+  auto props = WriterProperties::Builder()
+                   .pfor_options(PforOptions{PforDeltaMode::kFastLanes})
+                   ->pfor_options("a", PforOptions{PforDeltaMode::kSequential})
+                   ->build();
+
+  ASSERT_EQ(PforDeltaMode::kSequential,
+            props->pfor_options(ColumnPath::FromDotString("a")).delta_mode);
+  ASSERT_EQ(PforDeltaMode::kFastLanes,
+            props->pfor_options(ColumnPath::FromDotString("b")).delta_mode);
+}
+
 struct WriterPropertiesTestCase {
   WriterPropertiesTestCase(std::shared_ptr<WriterProperties> props, std::string label)
       : properties(std::move(props)), label(std::move(label)) {}

@@ -246,6 +246,9 @@ enum class PforDeltaMode {
   kDisabled,
   /// Choose per vector between raw values and sequential differences (packing mode 0).
   kSequential,
+  /// Choose per vector between raw values and FastLanes FL_ORDER differences
+  /// (packing mode 1; INT32 only).
+  kFastLanes,
 };
 
 /// \brief Per-column options for PFOR encoding.

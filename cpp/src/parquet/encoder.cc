@@ -1968,8 +1968,11 @@ std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encodin
     // the encoding tests, and MakeTypedEncoder's default -- gets the default.
     ::arrow::util::pfor::PforEncodeOptions options;
     if (properties != nullptr && descr != nullptr) {
-      options.delta_enabled =
-          properties->pfor_options(descr->path()).delta_mode != PforDeltaMode::kDisabled;
+      const PforDeltaMode mode = properties->pfor_options(descr->path()).delta_mode;
+      options.delta_enabled = mode != PforDeltaMode::kDisabled;
+      if (mode == PforDeltaMode::kFastLanes) {
+        options.packing_mode = ::arrow::util::pfor::PackingMode::kFastLanesDelta;
+      }
     }
     switch (type_num) {
       case Type::INT32:
