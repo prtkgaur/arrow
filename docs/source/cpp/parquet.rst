@@ -436,7 +436,11 @@ Encodings
   is off for that column. The writer may store the differences between
   neighboring values of a vector instead of the values when that is smaller;
   :func:`WriterProperties::Builder::pfor_options` configures the delta mode
-  (:enum:`PforDeltaMode`). This reader decodes both forms.
+  (:enum:`PforDeltaMode`). For INT32 columns, ``PforDeltaMode::kFastLanes``
+  stores full 1024-value delta vectors in the FastLanes layout instead, which
+  costs up to 124 bytes more per vector; it is off by default, and a reader
+  that does not know the layout rejects the page. This reader decodes every
+  form.
 
 Types
 -----
