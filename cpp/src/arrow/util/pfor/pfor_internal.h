@@ -26,11 +26,18 @@
 // offset array, then the vectors.
 //
 // Vector: frame_of_reference T, width byte, num_exceptions u16, the start value T
-// (delta vectors only), the packed residuals, the exception positions u16 and the
-// exception values T. Bits 0..6 of the width byte are the width, 0 to 64; bit 7
-// marks a delta vector, whose packed values are backward differences summed from
-// the start value after the exceptions are patched in. Packing mode 0, the only
-// one, packs the residuals sequentially, least significant bit first.
+// (delta vectors only), 31 lane bases T (FL_ORDER vectors only), the packed
+// residuals, the exception positions u16 and the exception values T. Bits 0..6 of
+// the width byte are the width, 0 to 64; bit 7 marks a delta vector, whose packed
+// values are backward differences summed from the start value after the
+// exceptions are patched in.
+//
+// Packing mode 0 packs every vector sequentially, least significant bit first. In
+// packing mode 1 a delta vector of exactly 1024 INT32 values stores its
+// differences in FL_ORDER in the FastLanes container (see
+// arrow/util/fastlanes/fastlanes_order_internal.h), and its exception positions
+// are FL_ORDER positions; every other vector stays sequential. The decoder tells
+// them apart from the packing mode, the delta flag and the element count.
 
 #pragma once
 
@@ -48,6 +55,20 @@
 #include "arrow/util/visibility.h"
 
 namespace arrow::util::pfor {
+
+/// \brief Whether a page of `T` in vectors of `vector_size` can use packing mode 1.
+template <typename T>
+constexpr bool PageCanUseFastLanes(int32_t vector_size) {
+  return sizeof(T) == 4 && vector_size == PforConstants::kPforVectorSize;
+}
+
+/// \brief Whether a vector is stored in FL_ORDER on a page of `packing_mode`.
+template <typename T>
+constexpr bool FastLanesApplies(PackingMode packing_mode, bool is_delta,
+                                int32_t num_elements) {
+  return packing_mode == PackingMode::kFastLanesDelta && is_delta &&
+         PageCanUseFastLanes<T>(num_elements);
+}
 
 /// \brief The fixed fields at the start of a vector; see the file comment.
 template <typename T>
@@ -150,21 +171,36 @@ class PforEncodedVector {
   T start_value() const { return start_value_; }
   void set_start_value(T start_value) { start_value_ = start_value; }
 
+  /// \brief Bases of lanes 1 to 31 of an FL_ORDER delta vector, empty otherwise.
+  /// Lane l's base is the value before its run.
+  const std::vector<T>& lane_bases() const { return lane_bases_; }
+  std::vector<T>& mutable_lane_bases() { return lane_bases_; }
+
  private:
   PforVectorInfo<T> info_;
   T start_value_ = 0;
+  std::vector<T> lane_bases_;
   std::vector<uint8_t> packed_values_;
   std::vector<PforConstants::PositionType> exception_positions_;
   std::vector<T> exception_values_;
 };
 
-/// \brief What the encoder may choose for a page. A decoder learns each vector's
-/// mode from the vector's header.
+/// \brief What the encoder is allowed to do, for one page.
+///
+/// delta_enabled and force_delta change only what the encoder chooses: a decoder
+/// learns which mode each vector used from the vector's own header. packing_mode
+/// is recorded in the page header, and a reader without packing mode 1 rejects a
+/// page that declares it.
 struct PforEncodeOptions {
   bool delta_enabled = true;
   /// Choose the delta mode for every vector that can take it, whatever it costs.
   /// For tests and benchmarks; no writer option sets it.
   bool force_delta = false;
+  /// The packing mode to ask for. PackingMode::kFastLanesDelta is applied only to
+  /// a page that PageCanUseFastLanes<T>() holds for and with the delta mode on,
+  /// and within it only to the vectors FastLanesApplies<T>() holds for. The page
+  /// header records the mode that was applied.
+  PackingMode packing_mode = PackingMode::kForBitPack;
 };
 
 /// \brief PFOR compression and decompression algorithms
@@ -193,9 +229,13 @@ class ARROW_EXPORT PforCompression {
   /// \param[in] data span over the compressed vector data
   /// \param[in] num_elements number of elements in this vector
   /// \param[out] values output buffer for num_elements decoded integers
+  /// \param[in] packing_mode the packing mode the page header declares: the two
+  ///            layouts of a delta vector take the same number of payload bytes,
+  ///            so reading one as the other yields wrong values rather than a
+  ///            length error
   /// \return number of bytes consumed from data, or error
   static Result<int64_t> DecodeVector(std::span<const uint8_t> data, int32_t num_elements,
-                                      T* values);
+                                      T* values, PackingMode packing_mode);
 
   static int64_t SerializedVectorSize(const PforEncodedVector<T>& vec,
                                       int32_t num_elements);

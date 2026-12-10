@@ -26,13 +26,17 @@
 #include <random>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "arrow/testing/gtest_util.h"
+#include "arrow/util/endian.h"
+#include "arrow/util/fastlanes/fastlanes_order_internal.h"
 #include "arrow/util/logging.h"
 #include "arrow/util/pfor/pfor_internal.h"
 #include "arrow/util/pfor/pfor_plan_internal.h"
 #include "arrow/util/pfor/pfor_wrapper_internal.h"
+#include "arrow/util/ubsan.h"
 
 namespace arrow::util::pfor {
 
@@ -67,7 +71,8 @@ class PforTest : public ::testing::Test {
     ASSERT_EQ(needed, written);
 
     std::vector<T> decoded(values.size());
-    ASSERT_OK(PforCompression<T>::DecodeVector(buffer, num_elements, decoded.data()));
+    ASSERT_OK(PforCompression<T>::DecodeVector(buffer, num_elements, decoded.data(),
+                                               PackingMode::kForBitPack));
     ASSERT_EQ(values, decoded);
 
     if (encoded_out != nullptr) {
@@ -133,12 +138,13 @@ void StoreLE32(uint8_t* dest, uint32_t value) {
 
 /// Encode `values` and return the compressed bytes, sized exactly.
 template <typename T>
-std::vector<uint8_t> EncodePage(const std::vector<T>& values) {
+std::vector<uint8_t> EncodePage(const std::vector<T>& values,
+                                const PforEncodeOptions& options = {}) {
   const auto num_values = static_cast<int32_t>(values.size());
   int64_t comp_size = PforWrapper<T>::GetMaxCompressedSize(num_values).ValueOrDie();
   std::vector<uint8_t> compressed(comp_size);
-  ARROW_CHECK_OK(
-      PforWrapper<T>::Encode(values.data(), num_values, compressed.data(), &comp_size));
+  ARROW_CHECK_OK(PforWrapper<T>::Encode(values.data(), num_values, compressed.data(),
+                                        &comp_size, options));
   compressed.resize(comp_size);
   return compressed;
 }
@@ -1012,7 +1018,7 @@ TYPED_TEST(PforTest, DeltaVectorDecodesWithoutThePrecedingVector) {
   std::vector<T> decoded(kVectorSize);
   ASSERT_OK(PforCompression<T>::DecodeVector(
       std::span<const uint8_t>(vector, page.data() + page.size() - vector), kVectorSize,
-      decoded.data()));
+      decoded.data(), PackingMode::kForBitPack));
   EXPECT_EQ(
       std::vector<T>(values.begin() + kVectorSize, values.begin() + 2 * kVectorSize),
       decoded);
@@ -1059,7 +1065,8 @@ TYPED_TEST(PforTest, DeltaWidthZeroWithANonzeroFrameMatchesTheGeneralDecode) {
       PforCompression<T>::SerializedVectorSize(encoded, kNumValues));
   ASSERT_OK(PforCompression<T>::SerializeVector(encoded, kNumValues, buffer));
   std::vector<T> decoded(kNumValues);
-  ASSERT_OK(PforCompression<T>::DecodeVector(buffer, kNumValues, decoded.data()));
+  ASSERT_OK(PforCompression<T>::DecodeVector(buffer, kNumValues, decoded.data(),
+                                             PackingMode::kForBitPack));
   for (int32_t i = 0; i < kNumValues; ++i) {
     ASSERT_EQ(decoded[i], static_cast<T>(kStart + (i + 1) * kFrame)) << "value " << i;
   }
@@ -1268,7 +1275,8 @@ TYPED_TEST(PforTest, ForceDeltaBypassesThePlannerChoice) {
   std::vector<uint8_t> buffer(size);
   ASSERT_OK(PforCompression<T>::SerializeVector(encoded, n, buffer));
   std::vector<T> decoded(values.size());
-  ASSERT_OK(PforCompression<T>::DecodeVector(buffer, n, decoded.data()));
+  ASSERT_OK(PforCompression<T>::DecodeVector(buffer, n, decoded.data(),
+                                             PackingMode::kForBitPack));
   ASSERT_EQ(values, decoded);
 }
 
@@ -1392,6 +1400,396 @@ TYPED_TEST(PforTest, DeltaEstimateAgreesWithExactSearch) {
   // The set of columns has to exercise both answers, or the agreement above
   // only shows that the estimate skips the delta search everywhere.
   EXPECT_GT(delta_chosen, 0);
+}
+
+// ----------------------------------------------------------------------
+// FastLanes Delta Tests
+//
+// Under PackingMode::kFastLanesDelta a delta vector of one full block of int32
+// values is stored in FL_ORDER and carries its lane bases. Most of these tests
+// force the delta mode so that the vector is in that layout whatever the cost
+// model would have chosen.
+
+namespace {
+
+constexpr int32_t kBlock = static_cast<int32_t>(PforConstants::kPforVectorSize);
+using fastlanes::kLanes;
+using fastlanes::kRows;
+
+PforEncodeOptions ForcedDelta(PackingMode packing_mode) {
+  PforEncodeOptions options;
+  options.force_delta = true;
+  options.packing_mode = packing_mode;
+  return options;
+}
+
+std::vector<int32_t> DecodePage(const std::vector<uint8_t>& page, int32_t n) {
+  std::vector<int32_t> decoded(n);
+  ARROW_CHECK_OK(
+      PforWrapper<int32_t>::Decode(page.data(), page.size(), n, decoded.data()));
+  return decoded;
+}
+
+// An ascending run whose steps are below 8, which the planner differences.
+std::vector<int32_t> SmoothRun(int32_t n, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::vector<int32_t> values(n);
+  int32_t x = 1000;
+  for (auto& v : values) v = (x += static_cast<int32_t>(rng() % 8));
+  return values;
+}
+
+std::vector<std::pair<std::string, std::vector<int32_t>>> FastLanesDeltaCases() {
+  std::vector<std::pair<std::string, std::vector<int32_t>>> cases;
+  std::mt19937 rng(11);
+  cases.emplace_back("sorted_smooth", SmoothRun(kBlock, 11));
+  {
+    // Spikes in the last row of lane 0, the first row of lane 1 and the last
+    // value of the block, which no width the planner picks can hold.
+    std::vector<int32_t> v(kBlock);
+    int32_t x = 1 << 20;
+    for (auto& e : v) e = (x += static_cast<int32_t>(rng() % 5) - 2);
+    v[0] = 5;
+    v[31] = -9000000;
+    v[32] = 77;
+    v[kBlock - 1] = 1 << 30;
+    cases.emplace_back("exceptions_at_run_edges", std::move(v));
+  }
+  cases.emplace_back("constant", std::vector<int32_t>(kBlock, 42));
+  {
+    std::vector<int32_t> v(kBlock);
+    for (int32_t i = 0; i < kBlock; ++i) v[i] = 7 * i;
+    cases.emplace_back("constant_step", std::move(v));
+  }
+  {
+    std::vector<int32_t> v(kBlock);
+    for (int32_t i = 0; i < kBlock; ++i) v[i] = 100000 - 3 * i;
+    cases.emplace_back("descending", std::move(v));
+  }
+  {
+    std::vector<int32_t> v(kBlock);
+    for (auto& e : v) e = static_cast<int32_t>(rng());
+    cases.emplace_back("random_full_range", std::move(v));
+  }
+  {
+    std::vector<int32_t> v(kBlock);
+    for (int32_t i = 0; i < kBlock; ++i) v[i] = (i * 37) % 1000;
+    cases.emplace_back("sawtooth", std::move(v));
+  }
+  cases.emplace_back("two_blocks_and_a_tail", SmoothRun(2 * kBlock + 300, 12));
+  return cases;
+}
+
+}  // namespace
+
+TEST(PforFastLanesTest, RoundTripsAndAddsTheLaneBases) {
+  for (const auto& [name, values] : FastLanesDeltaCases()) {
+    SCOPED_TRACE(name);
+    const auto n = static_cast<int32_t>(values.size());
+    const auto sequential = EncodePage(values, ForcedDelta(PackingMode::kForBitPack));
+    const auto fastlanes = EncodePage(values, ForcedDelta(PackingMode::kFastLanesDelta));
+    ASSERT_EQ(DecodePage(sequential, n), values);
+    ASSERT_EQ(DecodePage(fastlanes, n), values);
+
+    // Each full block adds its lane bases. The short tail stays sequential.
+    const int32_t full_blocks = n / kBlock;
+    ASSERT_EQ(fastlanes.size(), sequential.size() + static_cast<size_t>(full_blocks) *
+                                                        PforConstants::kStoredLaneBases *
+                                                        sizeof(int32_t));
+    ASSERT_EQ(fastlanes[0], static_cast<uint8_t>(PackingMode::kFastLanesDelta));
+    ASSERT_EQ(sequential[0], static_cast<uint8_t>(PackingMode::kForBitPack));
+  }
+}
+
+// The payload is checked against the layout's definition, written out one value
+// at a time from the formulas and not from the kernels: the difference stored at
+// position p is the one at file index FileIndex(p), the base of lane l is the
+// value before its run, and bit b of the value in row r of lane l is bit
+// r * w + b of the lane's stream. The page is little-endian.
+TEST(PforFastLanesTest, PayloadMatchesTheLayoutDefinition) {
+  const std::vector<int32_t> values = SmoothRun(kBlock, 5);
+  const auto page = EncodePage(values, ForcedDelta(PackingMode::kFastLanesDelta));
+  const uint8_t* vector = page.data() + PforConstants::kHeaderSize + sizeof(int32_t);
+
+  const auto info = PforVectorInfo<int32_t>::Load(
+                        {vector, static_cast<size_t>(page.data() + page.size() - vector)})
+                        .ValueOrDie();
+  ASSERT_TRUE(info.is_delta());
+  ASSERT_EQ(info.num_exceptions(), 0);
+  const int w = info.bit_width();
+  ASSERT_GT(w, 0);
+
+  const uint8_t* cursor = vector + PforVectorInfo<int32_t>::kStoredSize;
+  auto next_word = [&] {
+    const auto v = bit_util::FromLittleEndian(util::SafeLoadAs<uint32_t>(cursor));
+    cursor += sizeof(v);
+    return v;
+  };
+  ASSERT_EQ(static_cast<int32_t>(next_word()), values[0]);
+  for (int lane = 1; lane < kLanes; ++lane) {
+    ASSERT_EQ(static_cast<int32_t>(next_word()), values[fastlanes::RunStart(lane) - 1])
+        << "lane " << lane;
+  }
+
+  std::vector<uint32_t> expected(static_cast<size_t>(w) * kLanes, 0);
+  for (int row = 0; row < kRows; ++row) {
+    for (int lane = 0; lane < kLanes; ++lane) {
+      const int i = fastlanes::FileIndex(row * kLanes + lane);
+      const int32_t difference = i == 0 ? 0 : values[i] - values[i - 1];
+      const auto residual = static_cast<uint32_t>(difference - info.frame_of_reference());
+      for (int bit = 0; bit < w; ++bit) {
+        const int position = row * w + bit;
+        expected[(position / 32) * kLanes + lane] |= ((residual >> bit) & 1u)
+                                                     << (position % 32);
+      }
+    }
+  }
+  for (size_t word = 0; word < expected.size(); ++word) {
+    ASSERT_EQ(next_word(), expected[word]) << "word " << word;
+  }
+}
+
+// An exception position is a position in FL_ORDER. A jump at step 0 and at step
+// 31 of lane 5 puts one difference in the first row and one in the last.
+TEST(PforFastLanesTest, ExceptionsInTheFirstAndLastRowOfALane) {
+  constexpr int kLane = 5;
+  std::vector<int32_t> values = SmoothRun(kBlock, 7);
+  for (int step : {0, kRows - 1}) {
+    for (int32_t i = fastlanes::RunStart(kLane) + step; i < kBlock; ++i) {
+      values[i] += 1'000'000;
+    }
+  }
+  const auto encoded = PforCompression<int32_t>::EncodeVector(
+      values.data(), kBlock, ForcedDelta(PackingMode::kFastLanesDelta));
+  const auto& positions = encoded.exception_positions();
+  for (int row : {0, kRows - 1}) {
+    const int position = row * kLanes + kLane;
+    EXPECT_NE(std::find(positions.begin(), positions.end(), position), positions.end())
+        << "row " << row;
+  }
+  ASSERT_EQ(
+      DecodePage(EncodePage(values, ForcedDelta(PackingMode::kFastLanesDelta)), kBlock),
+      values);
+}
+
+// A width-0 FL_ORDER delta vector with no exceptions has every difference equal
+// to the frame, slot 0 of each lane included, so lane l's step k is
+// base + (k + 1) * frame, as in the sequential layout. The encoder never writes a
+// nonzero frame here, so the vector is built by hand.
+TEST(PforFastLanesTest, WidthZeroWithANonzeroFrame) {
+  constexpr int32_t kFrame = 7;
+  PforEncodedVector<int32_t> encoded;
+  encoded.mutable_info() =
+      PforVectorInfo<int32_t>(kFrame, /*bit_width=*/0,
+                              /*num_exceptions=*/0, /*is_delta=*/true);
+  std::vector<int32_t> bases(kLanes);
+  for (int lane = 0; lane < kLanes; ++lane) bases[lane] = 1000 * lane - 5;
+  encoded.set_start_value(bases[0]);
+  for (int lane = 1; lane < kLanes; ++lane) {
+    encoded.mutable_lane_bases().push_back(bases[lane]);
+  }
+  std::vector<uint8_t> buffer(
+      PforCompression<int32_t>::SerializedVectorSize(encoded, kBlock));
+  ASSERT_OK(PforCompression<int32_t>::SerializeVector(encoded, kBlock, buffer));
+  std::vector<int32_t> decoded(kBlock);
+  ASSERT_OK(PforCompression<int32_t>::DecodeVector(buffer, kBlock, decoded.data(),
+                                                   PackingMode::kFastLanesDelta));
+  for (int lane = 0; lane < kLanes; ++lane) {
+    for (int step = 0; step < kRows; ++step) {
+      ASSERT_EQ(decoded[fastlanes::RunStart(lane) + step],
+                bases[lane] + (step + 1) * kFrame)
+          << "lane " << lane << " step " << step;
+    }
+  }
+}
+
+// With the delta mode off there are no delta vectors for the layout to hold, so
+// a page asked to use it is written sequentially and its header says so: a
+// reader that does not know the layout reads it as it reads any other page.
+TEST(PforFastLanesTest, WithDeltaOffThePageIsSequential) {
+  std::mt19937 rng(3);
+  std::vector<int32_t> noisy(2 * kBlock + 300);
+  for (auto& v : noisy) v = static_cast<int32_t>(rng() % 100);
+  PforEncodeOptions requested;
+  requested.delta_enabled = false;
+  requested.packing_mode = PackingMode::kFastLanesDelta;
+  PforEncodeOptions sequential = requested;
+  sequential.packing_mode = PackingMode::kForBitPack;
+  const auto page = EncodePage(noisy, requested);
+  ASSERT_EQ(page[0], static_cast<uint8_t>(PackingMode::kForBitPack));
+  ASSERT_EQ(page, EncodePage(noisy, sequential));
+  ASSERT_EQ(DecodePage(page, static_cast<int32_t>(noisy.size())), noisy);
+}
+
+// With the delta mode on, the header declares packing mode 1 even when no vector
+// on the page ends up in FL_ORDER, so a page's mode depends on the options it
+// was written with and not on its values.
+TEST(PforFastLanesTest, WithDeltaOnThePageDeclaresTheMode) {
+  std::mt19937 rng(5);
+  std::vector<int32_t> noisy(kBlock);
+  for (auto& v : noisy) v = static_cast<int32_t>(rng());
+  PforEncodeOptions requested;
+  requested.packing_mode = PackingMode::kFastLanesDelta;
+  const auto page = EncodePage(noisy, requested);
+  ASSERT_EQ(page[0], static_cast<uint8_t>(PackingMode::kFastLanesDelta));
+  ASSERT_EQ(DecodePage(page, kBlock), noisy);
+}
+
+// Encodes `values` in vectors of `vector_size`, asking for the FastLanes
+// layout, and checks that the page records the sequential mode and round-trips.
+template <typename T>
+void ExpectSequentialPage(const std::vector<T>& values, int32_t vector_size) {
+  const auto n = static_cast<int32_t>(values.size());
+  const PforEncodeOptions options = ForcedDelta(PackingMode::kFastLanesDelta);
+  int64_t size = PforWrapper<T>::GetMaxCompressedSize(n, vector_size).ValueOrDie();
+  std::vector<uint8_t> page(size);
+  ASSERT_OK(
+      PforWrapper<T>::Encode(values.data(), n, vector_size, page.data(), &size, options));
+  ASSERT_EQ(page[0], static_cast<uint8_t>(PackingMode::kForBitPack));
+  std::vector<T> decoded(n);
+  ASSERT_OK(PforWrapper<T>::Decode(page.data(), size, n, decoded.data()));
+  ASSERT_EQ(decoded, values);
+}
+
+// The page records the mode it applied, which is the sequential one for 8-byte
+// values and for a vector size other than kPforVectorSize.
+TEST(PforFastLanesTest, PagesOutsideTheLayoutStaySequential) {
+  {
+    SCOPED_TRACE("int64");
+    std::mt19937 rng(3);
+    std::vector<int64_t> wide(kBlock);
+    int64_t y = 0;
+    for (auto& v : wide) v = (y += static_cast<int64_t>(rng() % 5));
+    ExpectSequentialPage(wide, kBlock);
+  }
+  {
+    SCOPED_TRACE("vector size 256");
+    std::vector<int32_t> values(512);
+    std::iota(values.begin(), values.end(), 0);
+    ExpectSequentialPage(values, 256);
+  }
+}
+
+// A mode-1 page holds three vectors: noise the planner packs plain, a smooth run
+// it differences, and a short tail. Only the full delta vector gains lane bases.
+TEST(PforFastLanesTest, PlainVectorsAndTheTailStaySequential) {
+  std::mt19937 rng(9);
+  std::vector<int32_t> values(2 * kBlock + 300);
+  for (int32_t i = 0; i < kBlock; ++i) values[i] = static_cast<int32_t>(rng() % 1000);
+  const std::vector<int32_t> run = SmoothRun(kBlock + 300, 9);
+  std::copy(run.begin(), run.end(), values.begin() + kBlock);
+
+  PforEncodeOptions fastlanes_delta;
+  fastlanes_delta.packing_mode = PackingMode::kFastLanesDelta;
+  const auto fastlanes = EncodePage(values, fastlanes_delta);
+  const auto sequential = EncodePage(values, PforEncodeOptions{});
+  ASSERT_EQ(fastlanes[0], static_cast<uint8_t>(PackingMode::kFastLanesDelta));
+  ASSERT_EQ(fastlanes.size(),
+            sequential.size() + PforConstants::kStoredLaneBases * sizeof(int32_t));
+  ASSERT_EQ(DecodePage(fastlanes, static_cast<int32_t>(values.size())), values);
+}
+
+TEST(PforFastLanesTest, PlannerChargesTheLaneBases) {
+  // The differences take 3 bits against more than 10 for the values, so delta
+  // wins by a wide margin until the side data it carries costs more than that.
+  const std::vector<int32_t> values = SmoothRun(kBlock, 13);
+  std::vector<int32_t> scratch(kBlock);
+  const auto no_bases =
+      ChooseVectorPlan<int32_t>(values.data(), kBlock, scratch.data(), true, false, 0);
+  ASSERT_TRUE(no_bases.delta);
+  const auto costly_bases = ChooseVectorPlan<int32_t>(
+      values.data(), kBlock, scratch.data(), true, false, int64_t{1} << 20);
+  ASSERT_FALSE(costly_bases.delta);
+}
+
+// As PforTest.PlannedSizeMatchesEncodedSize, with the lane bases an FL_ORDER
+// vector adds.
+TEST(PforFastLanesTest, PlannedSizeMatchesEncodedSize) {
+  std::vector<std::vector<int32_t>> inputs;
+  inputs.push_back(SmoothRun(kBlock, 21));
+  inputs.push_back(SmoothRun(kBlock, 23));
+  for (int step : {0, kRows - 1}) {
+    for (int32_t i = fastlanes::RunStart(5) + step; i < kBlock; ++i) {
+      inputs.back()[i] += 1'000'000;
+    }
+  }
+  inputs.emplace_back(kBlock);
+  for (int32_t i = 0; i < kBlock; ++i) inputs.back()[i] = 7 * i;
+  std::mt19937 rng(25);
+  inputs.emplace_back(kBlock);
+  for (auto& v : inputs.back()) v = static_cast<int32_t>(rng() % 1000);
+
+  PforEncodeOptions options;
+  options.packing_mode = PackingMode::kFastLanesDelta;
+  constexpr int64_t kLaneBaseBits =
+      PforConstants::kStoredLaneBases * static_cast<int64_t>(sizeof(int32_t)) * 8;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    SCOPED_TRACE("input " + std::to_string(i));
+    const std::vector<int32_t>& values = inputs[i];
+    std::vector<int32_t> scratch(kBlock);
+    const PforVectorPlan<int32_t> plan = ChooseVectorPlan<int32_t>(
+        values.data(), kBlock, scratch.data(), /*delta_enabled=*/true,
+        /*force_delta=*/false, kLaneBaseBits);
+    ASSERT_EQ((plan.cost_bits - static_cast<int64_t>(kBlock) * plan.bit_width) % 8, 0);
+
+    const auto encoded =
+        PforCompression<int32_t>::EncodeVector(values.data(), kBlock, options);
+    EXPECT_EQ(encoded.info().is_delta(), plan.delta);
+    EXPECT_EQ(encoded.lane_bases().size(),
+              plan.delta ? static_cast<size_t>(PforConstants::kStoredLaneBases) : 0);
+    EXPECT_EQ(PlannedVectorBytes(plan, kBlock),
+              PforCompression<int32_t>::SerializedVectorSize(encoded, kBlock));
+  }
+}
+
+TEST(PforFastLanesTest, RejectsModeOneWithEightByteValues) {
+  std::vector<int64_t> wide(kBlock, 1);
+  int64_t size = PforWrapper<int64_t>::GetMaxCompressedSize(kBlock).ValueOrDie();
+  std::vector<uint8_t> page(size);
+  ASSERT_OK(PforWrapper<int64_t>::Encode(wide.data(), kBlock, page.data(), &size));
+  page[0] = static_cast<uint8_t>(PackingMode::kFastLanesDelta);
+  std::vector<int64_t> decoded(kBlock);
+  ASSERT_RAISES(Invalid,
+                PforWrapper<int64_t>::Decode(page.data(), size, kBlock, decoded.data()));
+}
+
+TEST(PforFastLanesTest, RejectsModeOneWithAnotherVectorSize) {
+  auto page =
+      EncodePage(std::vector<int32_t>(kBlock, 1), ForcedDelta(PackingMode::kForBitPack));
+  page[0] = static_cast<uint8_t>(PackingMode::kFastLanesDelta);
+  page[1] = 8;  // log2 of a vector size the layout has no definition for
+  std::vector<int32_t> decoded(kBlock);
+  ASSERT_RAISES(Invalid, PforWrapper<int32_t>::Decode(page.data(), page.size(), kBlock,
+                                                      decoded.data()));
+}
+
+TEST(PforFastLanesTest, RejectsTruncatedLaneBases) {
+  const auto page =
+      EncodePage(SmoothRun(kBlock, 17), ForcedDelta(PackingMode::kFastLanesDelta));
+  // The bases follow the header, the one offset, the vector info and the start
+  // value. A page that ends inside them must be an error, not a short read.
+  const size_t bases_start = PforConstants::kHeaderSize + sizeof(int32_t) +
+                             PforVectorInfo<int32_t>::kStoredSize + sizeof(int32_t);
+  for (size_t kept : {size_t{0}, size_t{4}, size_t{123}}) {
+    SCOPED_TRACE(kept);
+    std::vector<int32_t> decoded(kBlock);
+    ASSERT_RAISES(Invalid, PforWrapper<int32_t>::Decode(
+                               page.data(), static_cast<int64_t>(bases_start + kept),
+                               kBlock, decoded.data()));
+  }
+}
+
+TEST(PforFastLanesTest, VectorReaderDecodesTheVectorsOfAFastLanesPage) {
+  const std::vector<int32_t> values = SmoothRun(2 * kBlock + 300, 19);
+  const auto n = static_cast<int32_t>(values.size());
+  const auto page = EncodePage(values, ForcedDelta(PackingMode::kFastLanesDelta));
+  ASSERT_OK_AND_ASSIGN(auto reader, PforWrapper<int32_t>::VectorReader::Open(page));
+  std::vector<int32_t> decoded(n);
+  for (int32_t v = 0; v < reader.num_vectors(); ++v) {
+    ASSERT_OK(reader.DecodeVector(
+        v, std::span<int32_t>(decoded).subspan(static_cast<size_t>(v) * kBlock)));
+  }
+  ASSERT_EQ(decoded, values);
 }
 
 }  // namespace arrow::util::pfor

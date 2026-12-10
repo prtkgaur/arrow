@@ -121,7 +121,7 @@ Result<typename PforWrapper<T>::PforHeader> PforWrapper<T>::LoadHeader(
   header.value_byte_width = util::SafeLoadAs<uint8_t>(ptr + 2);
   header.num_elements = bit_util::FromLittleEndian(util::SafeLoadAs<int32_t>(ptr + 3));
 
-  if (header.packing_mode != PforConstants::kPackingModeForBitPack) {
+  if (!IsSupportedPackingMode(header.packing_mode)) {
     return Status::Invalid("PFOR unsupported packing mode: ",
                            static_cast<int>(header.packing_mode));
   }
@@ -137,6 +137,14 @@ Result<typename PforWrapper<T>::PforHeader> PforWrapper<T>::LoadHeader(
   }
   if (header.num_elements < 0) {
     return Status::Invalid("PFOR invalid num_elements: ", header.num_elements);
+  }
+  // The encoder writes the mode it applied, so a page that names the FastLanes
+  // layout for a vector size or a type that has none was not written by it.
+  if (header.packing_mode == static_cast<uint8_t>(PackingMode::kFastLanesDelta) &&
+      !PageCanUseFastLanes<T>(1 << header.log_vector_size)) {
+    return Status::Invalid(
+        "PFOR FastLanes packing mode needs 4-byte values in vectors of ",
+        PforConstants::kPforVectorSize);
   }
   return header;
 }
@@ -194,7 +202,19 @@ Status PforWrapper<T>::Encode(const T* values, int32_t num_values, int32_t vecto
   uint8_t* dest = comp;
 
   PforHeader header;
-  header.packing_mode = PforConstants::kPackingModeForBitPack;
+  // A page is written in the layout it asks for only if the layout exists for
+  // its type and vector size, and only if the delta mode is on, since the layout
+  // is a layout of delta vectors. Otherwise the page is written sequentially and
+  // says so, so a writer can set the option once for a file of mixed column types
+  // and a reader without the layout can still read a page that does not use it.
+  // With the delta mode on, the page says FastLanes even when the planner leaves
+  // every vector on it sequential.
+  const bool use_fastlanes_delta = options.packing_mode == PackingMode::kFastLanesDelta &&
+                                   options.delta_enabled &&
+                                   PageCanUseFastLanes<T>(vector_size);
+  const PackingMode packing_mode =
+      use_fastlanes_delta ? PackingMode::kFastLanesDelta : PackingMode::kForBitPack;
+  header.packing_mode = static_cast<uint8_t>(packing_mode);
   header.log_vector_size = log_vector_size;
   header.value_byte_width = sizeof(T);
   header.num_elements = num_values;
@@ -214,8 +234,10 @@ Status PforWrapper<T>::Encode(const T* values, int32_t num_values, int32_t vecto
     int32_t start_idx = v * vector_size;
     int32_t elements_in_vector = std::min(vector_size, num_values - start_idx);
 
-    auto encoded =
-        PforCompression<T>::EncodeVector(values + start_idx, elements_in_vector, options);
+    PforEncodeOptions vector_options = options;
+    vector_options.packing_mode = packing_mode;
+    auto encoded = PforCompression<T>::EncodeVector(values + start_idx,
+                                                    elements_in_vector, vector_options);
 
     ARROW_ASSIGN_OR_RAISE(
         const int64_t bytes_written,
@@ -283,6 +305,7 @@ Result<typename PforWrapper<T>::VectorReader> PforWrapper<T>::VectorReader::Open
 
   VectorReader reader;
   reader.input_ = input;
+  reader.packing_mode_ = static_cast<PackingMode>(header.packing_mode);
   reader.num_elements_ = header.num_elements;
   reader.vector_size_ = 1 << header.log_vector_size;
   reader.num_vectors_ =
@@ -326,7 +349,7 @@ Status PforWrapper<T>::VectorReader::DecodeVector(int32_t vector_index,
   return PforCompression<T>::DecodeVector(
              std::span<const uint8_t>(vector_data,
                                       input_.data() + input_.size() - vector_data),
-             vector_length, output.data())
+             vector_length, output.data(), packing_mode_)
       .status();
 }
 
@@ -343,7 +366,7 @@ Status PforWrapper<T>::VectorReader::DecodeAll(T* values) const {
     ARROW_RETURN_NOT_OK(PforCompression<T>::DecodeVector(
         std::span<const uint8_t>(vector_data,
                                  input_.data() + input_.size() - vector_data),
-        std::min(vector_size_, num_elements_ - start), values + start));
+        std::min(vector_size_, num_elements_ - start), values + start, packing_mode_));
   }
   return Status::OK();
 }
@@ -368,9 +391,15 @@ Result<int64_t> PforWrapper<T>::GetMaxCompressedSize(int32_t num_values,
   // width it does pick costs no more than that. Bit packing rounds the packed
   // section up to a whole byte, hence the trailing byte. The delta mode adds
   // one full-width start value, and the model only chooses it when doing so
-  // still comes out cheaper, but the bound has to hold for either outcome.
+  // still comes out cheaper, but the bound has to hold for either outcome. A
+  // forced delta vector in FL_ORDER also carries its lane bases, which the cost
+  // model charges but a forced choice does not consult.
+  const int64_t lane_bases =
+      PageCanUseFastLanes<T>(vector_size)
+          ? PforConstants::kStoredLaneBases * static_cast<int64_t>(sizeof(T))
+          : 0;
   const int64_t max_vector_size = PforVectorInfo<T>::kStoredSize +
-                                  static_cast<int64_t>(sizeof(T)) +
+                                  static_cast<int64_t>(sizeof(T)) + lane_bases +
                                   vector_size * static_cast<int64_t>(sizeof(T)) + 1;
 
   return PforConstants::kHeaderSize + num_vectors * (kOffsetSize + max_vector_size);
