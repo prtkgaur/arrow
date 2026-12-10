@@ -34,7 +34,9 @@
 //     (compressed bytes for FSST, codes for OnPair), and an index that holds the
 //     page offset of every 64th row. To read row r a reader takes the offset of
 //     the nearest indexed row at or before r, adds at most 63 lengths, and decodes
-//     r alone. The index costs about half a bit per row and is charged.
+//     r alone. The index costs about half a bit per row and is charged. OnPair's
+//     dictionary and data pages are the stored format of onpair_page.h; FSST's
+//     pages are laid out here.
 //
 // Every read starts from a resident column chunk: the bytes are in memory and the
 // column-wide structure is already decoded, which is what a reader holds once it
@@ -47,7 +49,8 @@
 //               OnPair-auto that includes training every candidate budget
 //   load        microseconds to turn the stored chunk-level structure into the
 //               reader's form
-//   scan        MiB/s reconstructing every row
+//   scan        MiB/s reconstructing every row; OnPair's scan also checks each page
+//               and writes its Arrow offsets, the other codecs write the bytes only
 //   lookup      nanoseconds to read one row, drawn uniformly, with nothing reused
 //               from the previous read
 //   select_P    milliseconds to read a uniform random P% of the rows, in row order,
@@ -94,6 +97,7 @@
 #include "parquet/encoding.h"
 #include "parquet/onpair/bench_common.h"
 #include "parquet/onpair/onpair.h"
+#include "parquet/onpair/onpair_page.h"
 #include "parquet/schema.h"
 #include "parquet/types.h"
 
@@ -186,14 +190,8 @@ Packed Pack(const std::vector<uint64_t>& vals) {
   return out;
 }
 
-size_t VarintBytes(uint64_t x) {
-  size_t n = 1;
-  for (; x >= 0x80; x >>= 7) ++n;
-  return n;
-}
-
 // Per-row lengths within a page plus the offset of every kIndexStride-th row: how
-// FSST and OnPair pages find a row without decoding the rows before it.
+// FSST pages find a row without decoding the rows before it.
 struct RowLocator {
   Packed lengths;
   Packed index;
@@ -550,63 +548,47 @@ class OnPairCodec : public PagedCodec {
     }
     num_tokens_ = col.dict.num_tokens();
     code_bits_ = op::CodeWidth(num_tokens_);
-    dict_blob_.assign(col.dict.bytes.begin(),
-                      col.dict.bytes.begin() + col.dict.logical_bytes());
-    dict_offsets_ =
-        Pack(std::vector<uint64_t>(col.dict.offsets.begin(), col.dict.offsets.end()));
+    dict_page_ = op::SerializeDictionary(col.dict);
 
     max_row_codes_ = 0;
     pages_data_.clear();
     for (size_t p = 0; p < pages.count(); ++p) {
       const size_t first = pages.first[p];
       const size_t rows = pages.rows(p);
-      const size_t code_begin = col.row_offsets[first];
-      const size_t code_end = col.row_offsets[first + rows];
-      std::vector<uint64_t> counts(rows);
       for (size_t i = 0; i < rows; ++i) {
-        counts[i] = col.row_offsets[first + i + 1] - col.row_offsets[first + i];
-        max_row_codes_ = std::max<size_t>(max_row_codes_, counts[i]);
+        max_row_codes_ = std::max<size_t>(
+            max_row_codes_, col.row_offsets[first + i + 1] - col.row_offsets[first + i]);
       }
-      std::vector<uint32_t> codes(col.codes.begin() + code_begin,
-                                  col.codes.begin() + code_end);
-      Page page;
-      page.codes = op::PackValues(codes.data(), codes.size(), code_bits_);
-      page.num_codes = codes.size();
-      page.code_bytes = BitPackedBytes(codes.size(), code_bits_);
-      page.locator = MakeLocator(counts);
-      pages_data_.push_back(std::move(page));
+      pages_data_.push_back(op::EncodePage(col, first, rows));
     }
+    views_.clear();
+    offsets_.resize(MaxPageRows() + 1);
   }
 
+  // The dictionary page and the data pages as OnPairFormat.md lays them out, each with
+  // a Parquet page header.
   size_t StoredBytes() const override {
-    // The chunk stores the code width and the offsets' bit width, a byte each, and the
-    // token count as a varint.
-    size_t total = dict_blob_.size() + dict_offsets_.bytes + 2 +
-                   VarintBytes(num_tokens_) + kPageHeaderBytes;
-    for (const Page& p : pages_data_) {
-      // Each page also stores the bit widths of its counts and of its index, a byte each.
-      total += p.code_bytes + kPageHeaderBytes + p.locator.StoredBytes() + 2;
-    }
+    size_t total = dict_page_.size() + kPageHeaderBytes;
+    for (const auto& p : pages_data_) total += p.size() + kPageHeaderBytes;
     return total;
   }
 
+  // The dictionary into the decoder's form, and each page's header parsed once, as a
+  // reader holds them after opening the chunk.
   void Load() override {
-    op::CompactDictionary dict;
-    dict.bytes.assign(dict_blob_.size() + op::kDecodePadding, 0);
-    std::memcpy(dict.bytes.data(), dict_blob_.data(), dict_blob_.size());
-    dict.offsets.resize(num_tokens_ + 1);
-    for (size_t t = 0; t <= num_tokens_; ++t) {
-      dict.offsets[t] = static_cast<uint32_t>(dict_offsets_[t]);
+    view_.Build(op::ParseDictionary(dict_page_.data(), dict_page_.size()));
+    views_.clear();
+    for (const auto& p : pages_data_) {
+      views_.push_back(op::ParsePage(p.data(), p.size(), view_.num_tokens()));
     }
-    dict.RecomputeMaxTokenLen();
-    view_.Build(dict);
   }
 
+  // A reader's whole-page decode: the page is checked, and the bytes and the Arrow
+  // offsets of every value are written.
   size_t Scan(uint8_t* out, size_t cap) override {
     size_t w = 0;
-    for (const Page& p : pages_data_) {
-      w += op::DecompressPacked(view_, p.codes.data(), p.codes.size(), p.num_codes,
-                                code_bits_, out + w, cap - w);
+    for (const auto& p : pages_data_) {
+      w += op::DecodePage(view_, p.data(), p.size(), out + w, cap - w, offsets_.data());
     }
     return w;
   }
@@ -615,11 +597,7 @@ class OnPairCodec : public PagedCodec {
     size_t w = 0;
     for (size_t k = 0; k < n; ++k) {
       const size_t p = pages_->PageOf(rows[k]);
-      const Page& page = pages_data_[p];
-      const size_t r = rows[k] - pages_->first[p];
-      const auto [first_code, ncodes] = page.locator.Locate(r);
-      w += op::DecompressPackedRange(view_, page.codes.data(), page.codes.size(),
-                                     first_code, ncodes, code_bits_, out + w, cap - w);
+      w += op::DecodeRow(view_, views_[p], rows[k] - pages_->first[p], out + w, cap - w);
     }
     return w;
   }
@@ -633,12 +611,11 @@ class OnPairCodec : public PagedCodec {
   size_t max_row_codes() const { return max_row_codes_; }
 
  private:
-  struct Page {
-    std::vector<uint8_t> codes;
-    size_t num_codes = 0;
-    size_t code_bytes = 0;
-    RowLocator locator;
-  };
+  size_t MaxPageRows() const {
+    size_t m = 0;
+    for (size_t p = 0; p < pages_->count(); ++p) m = std::max(m, pages_->rows(p));
+    return m;
+  }
 
   std::string label_;
   op::Config cfg_;
@@ -647,9 +624,10 @@ class OnPairCodec : public PagedCodec {
   uint8_t chosen_budget_ = 0;
   size_t num_tokens_ = 0;
   size_t code_bits_ = 0;
-  std::vector<uint8_t> dict_blob_;
-  Packed dict_offsets_;
-  std::vector<Page> pages_data_;
+  std::vector<uint8_t> dict_page_;
+  std::vector<std::vector<uint8_t>> pages_data_;
+  std::vector<int32_t> offsets_;
+  std::vector<op::PageView> views_;
   size_t max_row_codes_ = 0;
   op::StridedDictionary view_;
 };
