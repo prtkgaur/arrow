@@ -23,7 +23,7 @@
 
 #include <cstdint>
 
-#include "arrow/util/fastlanes/fastlanes_container_internal.h"
+#include "arrow/util/fastlanes/fastlanes_order_internal.h"
 #include "arrow/util/visibility.h"
 
 namespace arrow::util::fastlanes {
