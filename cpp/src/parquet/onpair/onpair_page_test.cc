@@ -265,7 +265,6 @@ void TestMalformed() {
 
   dict("dictionary: empty", {});
   dict("dictionary: version", with(kGoldenDictionary, 0, 2));
-  dict("dictionary: no tokens", {0x01, 0x00});
   dict("dictionary: too many tokens", {0x01, 0x81, 0x80, 0x04});
   dict("dictionary: varint too long",
        {0x01, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01});
@@ -327,7 +326,7 @@ void TestMalformed() {
       op::DecodeRow(view, bad.data.get(), bad.size, 2, out.data(), out.size());
     });
   }
-  ExpectThrow("page for a larger dictionary",
+  ExpectThrow("page with codes for an empty dictionary",
               [&] { op::ParsePage(p.data.get(), p.size, 0); });
 }
 
@@ -342,8 +341,22 @@ void TestWriterRejects() {
   bad.dict.offsets[2] = bad.dict.offsets[1];
   ExpectThrow("empty token", [&] { op::SerializeDictionary(bad.dict); });
   bad = col;
-  bad.dict.offsets.assign({0});
-  ExpectThrow("no tokens", [&] { op::SerializeDictionary(bad.dict); });
+  bad.dict.offsets.clear();
+  ExpectThrow("no offsets", [&] { op::SerializeDictionary(bad.dict); });
+}
+
+// Columns with no values, or only empty ones, train no tokens, and still store and
+// read back: a 2-byte dictionary and pages without codes.
+void TestEmptyColumns() {
+  for (size_t rows : {size_t{0}, size_t{1}, size_t{100}}) {
+    const std::vector<uint8_t> bytes;
+    const std::vector<uint32_t> offsets(rows + 1, 0);
+    const op::Column col = op::CompressAuto(bytes.data(), 0, offsets.data(), rows, {});
+    const std::string name = "empty values, " + std::to_string(rows) + " rows";
+    if (op::SerializeDictionary(col.dict).size() != 2)
+      Fail(name, "dictionary is not 2 bytes");
+    RoundTrip(name, col, 64);
+  }
 }
 
 }  // namespace
@@ -354,6 +367,7 @@ int main() {
   TestGolden();
   TestMalformed();
   TestWriterRejects();
+  TestEmptyColumns();
   if (g_failures != 0) {
     std::printf("%d failure(s)\n", g_failures);
     return 1;

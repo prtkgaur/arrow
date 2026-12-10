@@ -154,7 +154,7 @@ class BitReader {
 
 void CheckDictionary(const CompactDictionary& dict) {
   const size_t n = dict.num_tokens();
-  if (n == 0 || n > kMaxDictionaryTokens || dict.offsets.front() != 0 ||
+  if (dict.offsets.empty() || n > kMaxDictionaryTokens || dict.offsets.front() != 0 ||
       dict.offsets.back() > dict.bytes.size()) {
     Bad("dictionary is invalid");
   }
@@ -312,10 +312,11 @@ std::vector<uint8_t> SerializeDictionary(const CompactDictionary& dict) {
 
 CompactDictionary ParseDictionary(const uint8_t* data, size_t size) {
   if (data == nullptr || size < 2) Bad("dictionary page is truncated");
+  // A column whose values are all empty has no tokens: its dictionary is 2 bytes.
   if (data[0] != kFormatVersion) Bad("dictionary page version is not supported");
   size_t pos = 1;
   const uint64_t n = GetVarint(data, size, &pos);
-  if (n == 0 || n > kMaxDictionaryTokens) Bad("dictionary token count is invalid");
+  if (n > kMaxDictionaryTokens) Bad("dictionary token count is invalid");
   const size_t lengths_size = SectionBytes(n, 4);
   if (size - pos < lengths_size) Bad("dictionary page is truncated");
   CompactDictionary dict;
@@ -386,7 +387,7 @@ std::vector<uint8_t> EncodePage(const Column& col, size_t first_row, size_t num_
 }
 
 PageView ParsePage(const uint8_t* page, size_t page_size, size_t num_tokens) {
-  if (num_tokens == 0 || num_tokens > kMaxDictionaryTokens) Bad("dictionary is invalid");
+  if (num_tokens > kMaxDictionaryTokens) Bad("dictionary is invalid");
   if (page == nullptr || page_size < 6) Bad("page is truncated");
   if (page[0] != kFormatVersion) Bad("page version is not supported");
   PageView v;
@@ -406,6 +407,8 @@ PageView ParsePage(const uint8_t* page, size_t page_size, size_t num_tokens) {
   if (v.decoded_bytes < v.num_codes || v.decoded_bytes > v.num_codes * kMaxTokenSize) {
     Bad("page code count does not match its decoded size");
   }
+  if (num_tokens == 0 && v.num_codes != 0)
+    Bad("page has codes but its dictionary is empty");
   v.counts_size = SectionBytes(v.num_rows, v.count_bits);
   v.index_size =
       SectionBytes((v.num_rows + kRowIndexStride - 1) / kRowIndexStride, v.index_bits);

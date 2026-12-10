@@ -46,12 +46,14 @@ definition levels carry them as for any encoding.
 | Field | Size | Meaning |
 |---|---|---|
 | version | 1 byte | 1 |
-| token count n | varint | 1 ≤ n ≤ 65,536 |
+| token count n | varint | 0 ≤ n ≤ 65,536 |
 | token lengths | bit-packed, n values of 4 bits | token t is (value t) + 1 bytes long, 1 to 16 |
 | token bytes | sum of the lengths | the tokens, concatenated in id order |
 
 A token's id is its position, from 0. The code width w of the chunk is ⌈log₂ n⌉, and 1 when
-n = 1. Tokens need not be distinct and need not include every byte value.
+n ≤ 1. Tokens need not be distinct and need not include every byte value. A dictionary of no
+tokens is valid only for a chunk whose pages have no codes, which is a chunk whose values are
+all empty.
 
 ## Data page
 
@@ -79,6 +81,7 @@ values.
 
 - the version is not 1, or c or x is outside 1 to 32;
 - r or d exceeds 2³¹ − 1, or d < m, or d > 16·m;
+- the dictionary has no tokens and m is not 0;
 - the page size differs from the header plus the three section sizes;
 - the code counts do not sum to m;
 - a row index entry differs from the number of codes before its value;
@@ -90,7 +93,7 @@ sizes, its row index entry, the counts it adds, and that its codes lie within th
 the dictionary. Such a reader may return another value's bytes from a page whose row index
 disagrees with its counts, but it must not read outside the page or write past its output.
 
-A dictionary page must be rejected if its version is not 1, n is outside 1 to 65,536, or its
+A dictionary page must be rejected if its version is not 1, n exceeds 65,536, or its
 size differs from the version, the varint, ⌈n / 2⌉ bytes of lengths and the token bytes.
 
 ## Writer choices
