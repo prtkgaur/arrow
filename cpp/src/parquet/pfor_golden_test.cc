@@ -108,18 +108,22 @@ struct Family {
   const char* name;
   bool delta_enabled;
   bool force_delta;
+  bool fastlanes_delta;
 };
 
 constexpr Family kFamilies[] = {
-    {"raw", false, false},
-    {"auto", true, false},
-    {"seq", true, true},
+    {"raw", false, false, false},  {"auto", true, false, false},
+    {"seq", true, true, false},    {"fl", true, true, true},
+    {"flauto", true, false, true},
 };
 
 ::arrow::util::pfor::PforEncodeOptions OptionsFor(const Family& family) {
   ::arrow::util::pfor::PforEncodeOptions options;
   options.delta_enabled = family.delta_enabled;
   options.force_delta = family.force_delta;
+  if (family.fastlanes_delta) {
+    options.packing_mode = ::arrow::util::pfor::PackingMode::kFastLanesDelta;
+  }
   return options;
 }
 
@@ -160,6 +164,8 @@ TYPED_TEST_SUITE(TestPforGoldenPages, PforGoldenTypes);
 TYPED_TEST(TestPforGoldenPages, GoldenPagesRoundTripByteForByte) {
   for (const char* column : kColumns) {
     for (const Family& family : kFamilies) {
+      // Packing mode 1 applies to 4-byte values only.
+      if (family.fastlanes_delta && sizeof(typename TypeParam::c_type) != 4) continue;
       CheckDecodes<TypeParam>(column, family.name);
       CheckEncodes<TypeParam>(column, family);
     }
