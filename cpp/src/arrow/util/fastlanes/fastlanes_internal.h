@@ -36,4 +36,9 @@ ARROW_EXPORT void PackBlock(uint8_t bit_width, const uint32_t* in, uint8_t* out)
 ARROW_EXPORT void UnpackBlock(uint8_t bit_width, const uint8_t* packed, uint32_t* grid,
                               uint32_t frame);
 
+/// \brief Running sums down every lane of an unpacked block, from `bases`,
+/// written to `out` in file order. `grid` is clobbered.
+ARROW_EXPORT void PrefixSumAndUntranspose(uint32_t* grid, const uint32_t* bases,
+                                          uint32_t* out);
+
 }  // namespace arrow::util::fastlanes
