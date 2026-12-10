@@ -33,7 +33,9 @@
 // predicated store is available, which removes the fixed over-copy entirely. This
 // is a compile-time guard on purpose: the portable path below is byte-identical
 // and only slower, so a build without SVE loses speed and nothing else.
-#if defined(__ARM_FEATURE_SVE)
+#if defined(__ARM_FEATURE_SVE) && defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#  define ONPAIR_SVE 1
 #  include <arm_sve.h>
 #endif
 
@@ -135,7 +137,10 @@ inline uint64_t LoadLeU64(const uint8_t* data, size_t data_len, size_t len) {
                  ? kBucketPrefixLen
                  : std::min(len, data_len);
   uint64_t v = 0;
-  std::memcpy(&v, data, n);  // little-endian host
+  std::memcpy(&v, data, n);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  v = __builtin_bswap64(v);
+#endif
   return v;
 }
 
@@ -1041,7 +1046,7 @@ size_t DecompressIntoStrided(const StridedDictionary& dict, const Column& col,
   return w;
 }
 
-#if defined(__ARM_FEATURE_SVE)
+#if defined(ONPAIR_SVE)
 // As above, storing exactly the token's length. One predicate serves both sides:
 // the load cannot read past the slot and the store writes no byte it does not own,
 // so there is no over-copy and no width dispatch.
@@ -1072,7 +1077,7 @@ size_t DecompressInto(const Column& col, uint8_t* out, size_t out_capacity) {
   }
   StridedDictionary view;
   view.Build(col.dict);
-#if defined(__ARM_FEATURE_SVE)
+#if defined(ONPAIR_SVE)
   return DecompressIntoStridedExact(view, col, out);
 #else
   const size_t maxlen = col.dict.max_token_len;
@@ -1157,8 +1162,7 @@ inline uint32_t GroupCodeAt(const uint8_t* p) {
   static_assert(kBits >= 1 && kBits <= 25, "the mask below would overflow");
   static_assert(kShift + kBits <= 32, "one 4-byte load must cover the code");
   constexpr uint32_t kMask = (uint32_t{1} << kBits) - 1;
-  uint32_t word;
-  std::memcpy(&word, p + kOff, sizeof(word));
+  const uint32_t word = LoadLe32(p + kOff);
   return (word >> kShift) & kMask;
 }
 
@@ -1211,8 +1215,7 @@ size_t DecompressStridedGroupBits(const StridedDictionary& dict, const uint8_t* 
   constexpr uint32_t kMask = (uint32_t{1} << kBits) - 1;
   size_t bitpos = 0;
   for (size_t i = g * Group::kCodes; i < ncodes; ++i) {
-    uint32_t word;
-    std::memcpy(&word, p + (bitpos >> 3), 4);
+    const uint32_t word = LoadLe32(p + (bitpos >> 3));
     uint32_t code = (word >> (bitpos & 7)) & kMask;
     bitpos += kBits;
     if (cap - w < kMaxTokenSize)
@@ -1223,7 +1226,7 @@ size_t DecompressStridedGroupBits(const StridedDictionary& dict, const uint8_t* 
   return w;
 }
 
-#if defined(__ARM_FEATURE_SVE)
+#if defined(ONPAIR_SVE)
 // And with a predicated store. One predicate covers the load and the store, so the
 // loop reads only the token's own bytes and writes only the bytes it owns: there is no
 // fixed over-copy, and no reason to dispatch on max_token_len.
@@ -1264,8 +1267,7 @@ size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
   constexpr uint32_t kMask = (uint32_t{1} << kBits) - 1;
   size_t bitpos = 0;
   for (size_t i = g * Group::kCodes; i < ncodes; ++i) {
-    uint32_t word;
-    std::memcpy(&word, p + (bitpos >> 3), 4);
+    const uint32_t word = LoadLe32(p + (bitpos >> 3));
     uint32_t code = (word >> (bitpos & 7)) & kMask;
     bitpos += kBits;
     if (cap - w < kMaxTokenSize)
@@ -1288,8 +1290,7 @@ size_t DecompressStridedFixed(const StridedDictionary& dict, const uint8_t* pack
   size_t bitpos = 0, w = 0;
   uint32_t mc = 0;
   for (size_t i = 0; i < ncodes; ++i) {
-    uint32_t word;
-    std::memcpy(&word, packed + (bitpos >> 3), 4);
+    const uint32_t word = LoadLe32(packed + (bitpos >> 3));
     uint32_t code = (word >> (bitpos & 7)) & mask;
     bitpos += bits;
     mc = code > mc ? code : mc;
@@ -1366,7 +1367,7 @@ size_t DecompressStridedDispatchBits(const StridedDictionary& dict, const uint8_
 size_t DecompressThroughView(const StridedDictionary& dict, const uint8_t* packed,
                              size_t ncodes, size_t bits, uint8_t* out, size_t cap,
                              uint32_t* max_code) {
-#if defined(__ARM_FEATURE_SVE)
+#if defined(ONPAIR_SVE)
 #  define ONPAIR_STRIDED_EXACT(B) \
     DecompressStridedGroupExactBits<B>(dict, packed, ncodes, out, cap, max_code)
   ONPAIR_DISPATCH_BITS(bits, ONPAIR_STRIDED_EXACT,
@@ -1416,8 +1417,7 @@ void CheckPackedStream(const uint8_t* packed, size_t packed_size, size_t ncodes,
     uint32_t max_code = 0;
     for (size_t i = 0; i < ncodes; ++i) {
       const size_t pos = i * bits;
-      uint32_t word;
-      std::memcpy(&word, packed + (pos >> 3), sizeof(word));
+      const uint32_t word = LoadLe32(packed + (pos >> 3));
       max_code = std::max(max_code, (word >> (pos & 7)) & mask);
     }
     if (max_code >= num_tokens) {
@@ -1462,8 +1462,7 @@ size_t DecompressRangeFixed(const StridedDictionary& dict, const uint8_t* packed
   const uint32_t mask = (uint32_t{1} << bits) - 1;
   size_t bitpos = first_code * bits, w = 0;
   for (size_t i = 0; i < ncodes; ++i) {
-    uint32_t word;
-    std::memcpy(&word, packed + (bitpos >> 3), 4);
+    const uint32_t word = LoadLe32(packed + (bitpos >> 3));
     const uint32_t code = (word >> (bitpos & 7)) & mask;
     bitpos += bits;
     if (code >= ntokens) {

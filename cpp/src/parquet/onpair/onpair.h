@@ -18,9 +18,9 @@
 // OnPair short-string compression for benchmark comparisons with FSST. The
 // implementation follows arXiv:2508.02280 but uses adaptive merge thresholds,
 // trie-backed overflow buckets, and deterministic row sampling. Tokens are
-// at most 16 bytes. Packed streams are little-endian and require the documented
-// input and output padding. The current decode kernels require a little-endian
-// host.
+// at most 16 bytes. Packed streams are least-significant-bit first on any host, and
+// these in-memory functions require the documented input and output padding;
+// onpair_page.h reads and writes the stored format without it.
 
 #pragma once
 
@@ -188,6 +188,16 @@ size_t DecompressInto(const Column& col, uint8_t* out, size_t out_capacity);
 // the true code width (ceil(log2 num_tokens)). These pack/unpack it so decode
 // pays the real unpacking cost, keeping ratio and decode mutually consistent.
 
+/// The 4 bytes at `p` as a little-endian value, on a host of either byte order.
+inline uint32_t LoadLe32(const uint8_t* p) {
+  uint32_t w;
+  std::memcpy(&w, p, sizeof(w));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  w = __builtin_bswap32(w);
+#endif
+  return w;
+}
+
 /// Read `nbits` (<=25) at bit offset `bitpos`, little-endian / LSB-first.
 /// `p` must have 4 readable bytes at the containing word.
 inline uint32_t GetBits(const uint8_t* p, size_t size, size_t bitpos, size_t nbits) {
@@ -196,8 +206,7 @@ inline uint32_t GetBits(const uint8_t* p, size_t size, size_t bitpos, size_t nbi
       size - byte_offset < sizeof(uint32_t)) {
     throw std::invalid_argument("Invalid OnPair bit range");
   }
-  uint32_t w;
-  std::memcpy(&w, p + byte_offset, sizeof(w));
+  const uint32_t w = LoadLe32(p + byte_offset);
   return (w >> (bitpos & 7)) & (nbits >= 32 ? 0xFFFFFFFFu : ((1u << nbits) - 1));
 }
 
