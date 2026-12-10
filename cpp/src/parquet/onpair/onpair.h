@@ -234,6 +234,13 @@ size_t DecompressPacked(const StridedDictionary& dict, const uint8_t* packed,
                         size_t packed_size, size_t ncodes, size_t bits, uint8_t* out,
                         size_t out_capacity);
 
+/// Same, and writes to before[i] the bytes decoded before code i, so a caller that
+/// knows where each value's codes start can find where its bytes start. `before` must
+/// hold `ncodes` entries.
+size_t DecompressPackedRecording(const StridedDictionary& dict, const uint8_t* packed,
+                                 size_t packed_size, size_t ncodes, size_t bits,
+                                 uint8_t* out, size_t out_capacity, uint32_t* before);
+
 /// Decode codes [first_code, first_code + ncodes) of a bit-packed stream without
 /// touching the codes before them. This is how a reader fetches one row: the row's
 /// first code can sit at any bit, so the range need not start on a byte.

@@ -73,8 +73,9 @@ without decoding the values before it. Entry 0 is always 0.
 
 ## What a reader must reject
 
-A reader decoding a whole page must reject it, before producing any value, if any of these
-holds:
+A reader decoding a whole page must reject it if any of these holds. It may write output
+before it detects the problem; that output is then unspecified, and the page yields no
+values.
 
 - the version is not 1, or c or x is outside 1 to 32;
 - r or d exceeds 2³¹ − 1, or d < m, or d > 16·m;

@@ -18,10 +18,10 @@
 // The stored form of an OnPair column chunk: one dictionary page and its data pages.
 // OnPairFormat.md specifies the bytes; this header reads and writes them.
 //
-// Every reader here checks a page completely before it writes output, and reads
-// nothing outside the buffer it is given: callers need no padding after a page or a
-// dictionary. A malformed input throws std::invalid_argument. Output buffers still
-// take kDecodePadding bytes past the decoded length, which the decoder over-stores.
+// Every reader here rejects a malformed page and reads nothing outside the buffer it
+// is given: callers need no padding after a page or a dictionary. A malformed input
+// throws std::invalid_argument. Output buffers still take kDecodePadding bytes past the
+// decoded length, which the decoder over-stores.
 
 #pragma once
 
@@ -78,6 +78,9 @@ struct PageView {
   size_t index_size = 0;
   const uint8_t* codes = nullptr;
   size_t codes_size = 0;
+  /// Codes the decoder reads in place; the few after them, whose four-byte read
+  /// window would pass the end of the page, it decodes from a short copy.
+  uint64_t direct_codes = 0;
 };
 
 /// Parse a data page body and check its header and section sizes against each other
@@ -86,11 +89,12 @@ struct PageView {
 PageView ParsePage(const uint8_t* page, size_t page_size, size_t num_tokens);
 
 /// Decode every row of a page into concatenated bytes and num_rows + 1 offsets from
-/// zero, the layout of an Arrow string array. Checks the whole page first: the code
-/// counts add up to the code count, the row index agrees with them, every code is in
-/// the dictionary and the tokens add up to decoded_bytes. `out_capacity` must be at
-/// least decoded_bytes + kDecodePadding and `offsets` must hold num_rows + 1 entries.
-/// Returns decoded_bytes.
+/// zero, the layout of an Arrow string array. Rejects a page whose code counts do not
+/// add up to its code count or disagree with its row index before writing anything,
+/// and one with a code past the dictionary or tokens that do not add up to
+/// decoded_bytes as it decodes; after a rejection the output is unspecified.
+/// `out_capacity` must be at least decoded_bytes + kDecodePadding and `offsets` must
+/// point at num_rows + 1 entries. Returns decoded_bytes.
 size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
                   uint8_t* out, size_t out_capacity, int32_t* offsets);
 
@@ -102,6 +106,11 @@ size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t pag
 /// kDecodePadding. Returns the row's byte length.
 size_t DecodeRow(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
                  size_t row, uint8_t* out, size_t out_capacity);
+
+/// The same against a page parsed once by the caller, for a reader that reads several
+/// rows of one page. `v` must come from ParsePage with this dictionary's token count.
+size_t DecodeRow(const StridedDictionary& dict, const PageView& v, size_t row,
+                 uint8_t* out, size_t out_capacity);
 
 /// The bytes of the per-row code counts and the row index for rows with these code
 /// counts, as EncodePage stores them.

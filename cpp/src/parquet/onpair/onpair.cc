@@ -1176,10 +1176,10 @@ __attribute__((always_inline)) inline void ForEachCodeInGroup(const uint8_t* p, 
 }
 
 // The strided portable loop, group-unrolled.
-template <size_t kCopy, size_t kBits>
+template <size_t kCopy, size_t kBits, bool kRecord>
 size_t DecompressStridedGroupBits(const StridedDictionary& dict, const uint8_t* packed,
                                   size_t ncodes, uint8_t* out, size_t cap,
-                                  uint32_t* max_code) {
+                                  uint32_t* max_code, uint32_t* before) {
   using Group = PackedCodeGroup<kBits, kGroupCodesRequest>;
   const uint8_t* slots = dict.slots;
   const uint8_t* lens = dict.lens.data();
@@ -1190,6 +1190,7 @@ size_t DecompressStridedGroupBits(const StridedDictionary& dict, const uint8_t* 
   // lambda at some widths (9 and 11 among them) and calls it once per code.
   auto emit = [&](uint32_t code) __attribute__((always_inline)) {
     mc = code > mc ? code : mc;
+    if constexpr (kRecord) *before++ = static_cast<uint32_t>(w);
     std::memcpy(out + w, slots + size_t{code} * StridedDictionary::kStride, kCopy);
     w += lens[code];
   };
@@ -1230,10 +1231,10 @@ size_t DecompressStridedGroupBits(const StridedDictionary& dict, const uint8_t* 
 // And with a predicated store. One predicate covers the load and the store, so the
 // loop reads only the token's own bytes and writes only the bytes it owns: there is no
 // fixed over-copy, and no reason to dispatch on max_token_len.
-template <size_t kBits>
+template <size_t kBits, bool kRecord>
 size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
                                        const uint8_t* packed, size_t ncodes, uint8_t* out,
-                                       size_t cap, uint32_t* max_code) {
+                                       size_t cap, uint32_t* max_code, uint32_t* before) {
   using Group = PackedCodeGroup<kBits, kGroupCodesRequest>;
   const uint8_t* slots = dict.slots;
   const uint8_t* lens = dict.lens.data();
@@ -1243,6 +1244,7 @@ size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
   // Forced inline, for the reason given in DecompressStridedGroupBits.
   auto emit = [&](uint32_t code) __attribute__((always_inline)) {
     mc = code > mc ? code : mc;
+    if constexpr (kRecord) *before++ = static_cast<uint32_t>(w);
     const uint32_t len = lens[code];
     svbool_t pg = svwhilelt_b8_u32(0u, len);
     svst1_u8(pg, out + w,
@@ -1280,10 +1282,10 @@ size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
 #endif
 
 // Runtime fallback for valid widths that training does not produce.
-template <size_t kCopy>
+template <size_t kCopy, bool kRecord>
 size_t DecompressStridedFixed(const StridedDictionary& dict, const uint8_t* packed,
                               size_t ncodes, size_t bits, uint8_t* out, size_t cap,
-                              uint32_t* max_code) {
+                              uint32_t* max_code, uint32_t* before) {
   const uint8_t* slots = dict.slots;
   const uint8_t* lens = dict.lens.data();
   const uint32_t mask = (bits >= 32) ? 0xFFFFFFFFu : ((1u << bits) - 1);
@@ -1296,6 +1298,7 @@ size_t DecompressStridedFixed(const StridedDictionary& dict, const uint8_t* pack
     mc = code > mc ? code : mc;
     if (cap - w < kMaxTokenSize)
       throw std::invalid_argument("OnPair output buffer is too small");
+    if constexpr (kRecord) *before++ = static_cast<uint32_t>(w);
     std::memcpy(out + w, slots + size_t{code} * StridedDictionary::kStride, kCopy);
     w += lens[code];
   }
@@ -1347,15 +1350,16 @@ size_t DecompressStridedFixed(const StridedDictionary& dict, const uint8_t* pack
       return FALLBACK;                             \
   }
 
-template <size_t kCopy>
+template <size_t kCopy, bool kRecord>
 size_t DecompressStridedDispatchBits(const StridedDictionary& dict, const uint8_t* packed,
                                      size_t ncodes, size_t bits, uint8_t* out, size_t cap,
-                                     uint32_t* max_code){
-#define ONPAIR_STRIDED(B) \
-  DecompressStridedGroupBits<kCopy, B>(dict, packed, ncodes, out, cap, max_code)
-    ONPAIR_DISPATCH_BITS(bits, ONPAIR_STRIDED,
-                         DecompressStridedFixed<kCopy>(dict, packed, ncodes, bits, out,
-                                                       cap, max_code))
+                                     uint32_t* max_code, uint32_t* before) {
+#define ONPAIR_STRIDED(B)                                                       \
+  DecompressStridedGroupBits<kCopy, B, kRecord>(dict, packed, ncodes, out, cap, \
+                                                max_code, before)
+  ONPAIR_DISPATCH_BITS(bits, ONPAIR_STRIDED,
+                       (DecompressStridedFixed<kCopy, kRecord>(
+                           dict, packed, ncodes, bits, out, cap, max_code, before)))
 #undef ONPAIR_STRIDED
 }
 
@@ -1364,15 +1368,17 @@ size_t DecompressStridedDispatchBits(const StridedDictionary& dict, const uint8_
 // `max_code` receives the largest code decoded, so the caller can reject a stream with a
 // code past the last token without a separate pass over it. The kernels check `cap`, the
 // bytes `out` holds, as they write, and throw before a store that would not fit.
+template <bool kRecord>
 size_t DecompressThroughView(const StridedDictionary& dict, const uint8_t* packed,
                              size_t ncodes, size_t bits, uint8_t* out, size_t cap,
-                             uint32_t* max_code) {
+                             uint32_t* max_code, uint32_t* before) {
 #if defined(ONPAIR_SVE)
-#  define ONPAIR_STRIDED_EXACT(B) \
-    DecompressStridedGroupExactBits<B>(dict, packed, ncodes, out, cap, max_code)
+#  define ONPAIR_STRIDED_EXACT(B)                                               \
+    DecompressStridedGroupExactBits<B, kRecord>(dict, packed, ncodes, out, cap, \
+                                                max_code, before)
   ONPAIR_DISPATCH_BITS(bits, ONPAIR_STRIDED_EXACT,
-                       DecompressStridedFixed<kMaxTokenSize>(dict, packed, ncodes, bits,
-                                                             out, cap, max_code))
+                       (DecompressStridedFixed<kMaxTokenSize, kRecord>(
+                           dict, packed, ncodes, bits, out, cap, max_code, before)))
 #  undef ONPAIR_STRIDED_EXACT
 #else
   // Read the width, do not scan for it: an O(tokens) scan here costs 1-3% on
@@ -1387,13 +1393,13 @@ size_t DecompressThroughView(const StridedDictionary& dict, const uint8_t* packe
   // to kStride, so every width here is in bounds and reads defined bytes.
   const size_t maxlen = dict.max_token_len;
   if (maxlen <= 4)
-    return DecompressStridedDispatchBits<4>(dict, packed, ncodes, bits, out, cap,
-                                            max_code);
+    return DecompressStridedDispatchBits<4, kRecord>(dict, packed, ncodes, bits, out, cap,
+                                                     max_code, before);
   if (maxlen <= 8)
-    return DecompressStridedDispatchBits<8>(dict, packed, ncodes, bits, out, cap,
-                                            max_code);
-  return DecompressStridedDispatchBits<kMaxTokenSize>(dict, packed, ncodes, bits, out,
-                                                      cap, max_code);
+    return DecompressStridedDispatchBits<8, kRecord>(dict, packed, ncodes, bits, out, cap,
+                                                     max_code, before);
+  return DecompressStridedDispatchBits<kMaxTokenSize, kRecord>(
+      dict, packed, ncodes, bits, out, cap, max_code, before);
 #endif
 }
 
@@ -1429,9 +1435,12 @@ void CheckPackedStream(const uint8_t* packed, size_t packed_size, size_t ncodes,
 
 }  // namespace
 
-size_t DecompressPacked(const StridedDictionary& dict, const uint8_t* packed,
-                        size_t packed_size, size_t ncodes, size_t bits, uint8_t* out,
-                        size_t out_capacity) {
+namespace {
+
+template <bool kRecord>
+size_t DecompressPackedImpl(const StridedDictionary& dict, const uint8_t* packed,
+                            size_t packed_size, size_t ncodes, size_t bits, uint8_t* out,
+                            size_t out_capacity, uint32_t* before) {
   if ((dict.slots == nullptr && !dict.lens.empty()) ||
       dict.max_token_len > kMaxTokenSize) {
     throw std::invalid_argument("Invalid OnPair strided dictionary");
@@ -1443,12 +1452,31 @@ size_t DecompressPacked(const StridedDictionary& dict, const uint8_t* packed,
   CheckPackedStream(packed, packed_size, ncodes, bits, dict.num_tokens(), out,
                     /*scan_codes=*/!view_covers);
   uint32_t max_code = 0;
-  const size_t w =
-      DecompressThroughView(dict, packed, ncodes, bits, out, out_capacity, &max_code);
+  const size_t w = DecompressThroughView<kRecord>(dict, packed, ncodes, bits, out,
+                                                  out_capacity, &max_code, before);
   if (ncodes != 0 && max_code >= dict.num_tokens()) {
     throw std::invalid_argument("OnPair packed code is outside the dictionary");
   }
   return w;
+}
+
+}  // namespace
+
+size_t DecompressPacked(const StridedDictionary& dict, const uint8_t* packed,
+                        size_t packed_size, size_t ncodes, size_t bits, uint8_t* out,
+                        size_t out_capacity) {
+  return DecompressPackedImpl<false>(dict, packed, packed_size, ncodes, bits, out,
+                                     out_capacity, nullptr);
+}
+
+size_t DecompressPackedRecording(const StridedDictionary& dict, const uint8_t* packed,
+                                 size_t packed_size, size_t ncodes, size_t bits,
+                                 uint8_t* out, size_t out_capacity, uint32_t* before) {
+  if (before == nullptr && ncodes != 0) {
+    throw std::invalid_argument("OnPair code positions must not be null");
+  }
+  return DecompressPackedImpl<true>(dict, packed, packed_size, ncodes, bits, out,
+                                    out_capacity, before);
 }
 
 namespace {

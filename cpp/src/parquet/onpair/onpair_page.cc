@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -93,41 +94,62 @@ class BitWriter {
   size_t used_ = 0;
 };
 
+// The 8 bytes at `p` as a little-endian value, on a host of either byte order.
+inline uint64_t LoadLe64(const uint8_t* p) {
+  uint64_t w;
+  std::memcpy(&w, p, sizeof(w));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  w = __builtin_bswap64(w);
+#endif
+  return w;
+}
+
 // Value i of a section of `bits`-bit values, `bits` in 1..32, reading only the
-// section's bytes, one at a time so the result does not depend on the host's byte
-// order.
-uint32_t ReadValue(const uint8_t* p, size_t size, uint64_t i, size_t bits) {
+// section's bytes: one 8-byte load where the section has 8 bytes left, and the
+// remaining bytes one at a time near its end.
+inline uint32_t ReadValue(const uint8_t* p, size_t size, uint64_t i, size_t bits) {
   const uint64_t bitpos = i * bits;
   const uint64_t byte = bitpos >> 3;
   const size_t shift = static_cast<size_t>(bitpos & 7);
+  const uint64_t mask = (uint64_t{1} << bits) - 1;
+  if (byte <= size && size - byte >= 8) {
+    return static_cast<uint32_t>((LoadLe64(p + byte) >> shift) & mask);
+  }
   const size_t need = (shift + bits + 7) / 8;
   if (byte > size || size - byte < need) Bad("page section is truncated");
   uint64_t v = 0;
   for (size_t k = 0; k < need; ++k) v |= uint64_t{p[byte + k]} << (8 * k);
-  return static_cast<uint32_t>((v >> shift) & ((uint64_t{1} << bits) - 1));
+  return static_cast<uint32_t>((v >> shift) & mask);
 }
 
 // Reads a section's values in order.
 class BitReader {
  public:
   BitReader(const uint8_t* p, size_t size, size_t bits)
-      : p_(p), size_(size), bits_(bits) {}
+      : p_(p),
+        size_(size),
+        bits_(bits),
+        mask_((uint64_t{1} << bits) - 1),
+        fast_end_(size >= 8 ? uint64_t{size - 8} * 8 : 0),
+        has_fast_(size >= 8) {}
+
   uint32_t Next() {
-    while (have_ < bits_) {
-      if (pos_ >= size_) Bad("page section is truncated");
-      acc_ |= uint64_t{p_[pos_++]} << have_;
-      have_ += 8;
+    uint32_t v;
+    if (has_fast_ && bitpos_ <= fast_end_) {
+      v = static_cast<uint32_t>((LoadLe64(p_ + (bitpos_ >> 3)) >> (bitpos_ & 7)) & mask_);
+    } else {
+      v = ReadValue(p_, size_, bitpos_ / bits_, bits_);
     }
-    const uint32_t v = static_cast<uint32_t>(acc_ & ((uint64_t{1} << bits_) - 1));
-    acc_ >>= bits_;
-    have_ -= bits_;
+    bitpos_ += bits_;
     return v;
   }
 
  private:
   const uint8_t* p_;
-  size_t size_, bits_, pos_ = 0, have_ = 0;
-  uint64_t acc_ = 0;
+  size_t size_, bits_;
+  uint64_t mask_, fast_end_;
+  bool has_fast_;
+  uint64_t bitpos_ = 0;
 };
 
 void CheckDictionary(const CompactDictionary& dict) {
@@ -185,21 +207,25 @@ class CodeStream {
       : codes_(v.codes),
         size_(v.codes_size),
         bits_(v.code_bits),
-        num_codes_(v.num_codes) {
-    if (size_ >= 4) {
-      // RequiredPackedSize(m) = (m - 1) * bits / 8 + 4 must not exceed the stream.
-      const uint64_t fit = (8 * uint64_t{size_ - 4} + 7) / bits_ + 1;
-      direct_ = std::min<uint64_t>(num_codes_, fit) / 8 * 8;
-    }
-  }
+        num_codes_(v.num_codes),
+        direct_(v.direct_codes) {}
 
-  size_t DecodeAll(const StridedDictionary& dict, uint8_t* out, size_t cap) const {
+  // Decode every code, writing to before[i] the bytes decoded before code i.
+  size_t DecodeAllRecording(const StridedDictionary& dict, uint8_t* out, size_t cap,
+                            uint32_t* before) const {
     size_t w = 0;
-    if (direct_ > 0) w = DecompressPacked(dict, codes_, size_, direct_, bits_, out, cap);
+    if (direct_ > 0) {
+      w = DecompressPackedRecording(dict, codes_, size_, direct_, bits_, out, cap,
+                                    before);
+    }
     if (num_codes_ > direct_) {
       Tail t(*this);
-      w += DecompressPacked(dict, t.bytes, t.size, num_codes_ - direct_, bits_, out + w,
-                            cap - w);
+      const size_t n = static_cast<size_t>(num_codes_ - direct_);
+      uint32_t* rest = before + direct_;
+      const size_t w2 = DecompressPackedRecording(dict, t.bytes, t.size, n, bits_,
+                                                  out + w, cap - w, rest);
+      for (size_t k = 0; k < n; ++k) rest[k] += static_cast<uint32_t>(w);
+      w += w2;
     }
     return w;
   }
@@ -237,8 +263,29 @@ class CodeStream {
 
   const uint8_t* codes_;
   size_t size_, bits_;
-  uint64_t num_codes_, direct_ = 0;
+  uint64_t num_codes_, direct_;
 };
+
+// The number of codes up to the end of each value, checking that the counts add up
+// to the code count and that every row index entry matches them.
+// Not zero-filled: every entry is written before it is read.
+std::unique_ptr<uint32_t[]> CheckCountsAndIndex(const PageView& v) {
+  std::unique_ptr<uint32_t[]> ends(new uint32_t[v.num_rows]);
+  BitReader reader(v.counts, v.counts_size, v.count_bits);
+  uint64_t code = 0;
+  for (uint64_t r = 0; r < v.num_rows; ++r) {
+    if (r % kRowIndexStride == 0 &&
+        ReadValue(v.index, v.index_size, r / kRowIndexStride, v.index_bits) != code) {
+      Bad("page row index does not match its code counts");
+    }
+    const uint32_t count = reader.Next();
+    if (count > v.num_codes - code) Bad("page code counts exceed its code count");
+    code += count;
+    ends[r] = static_cast<uint32_t>(code);
+  }
+  if (code != v.num_codes) Bad("page code counts do not add up to its code count");
+  return ends;
+}
 
 }  // namespace
 
@@ -371,6 +418,11 @@ PageView ParsePage(const uint8_t* page, size_t page_size, size_t num_tokens) {
   v.counts = page + pos;
   v.index = v.counts + v.counts_size;
   v.codes = v.index + v.index_size;
+  if (v.codes_size >= 4) {
+    // The kernels need (m - 1) * bits / 8 + 4 bytes for m codes; see CodeStream.
+    const uint64_t fit = (8 * uint64_t{v.codes_size - 4} + 7) / v.code_bits + 1;
+    v.direct_codes = std::min<uint64_t>(v.num_codes, fit) / 8 * 8;
+  }
   return v;
 }
 
@@ -382,38 +434,32 @@ size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t pag
   }
   if (offsets == nullptr) Bad("page offsets are null");
 
-  // Check the page and write the offsets in one pass, before any byte is decoded.
-  BitReader counts(v.counts, v.counts_size, v.count_bits);
-  BitReader codes(v.codes, v.codes_size, v.code_bits);
-  uint64_t code = 0, bytes = 0;
+  // Counts and index are checked before any byte is written. The decode then checks
+  // every code against the dictionary and the output bound as it goes, and records
+  // where each code's bytes start, which gives each value's offset at its first code.
+  const std::unique_ptr<uint32_t[]> ends = CheckCountsAndIndex(v);
+  std::unique_ptr<uint32_t[]> before(new uint32_t[v.num_codes + 1]);
+  const size_t w =
+      CodeStream(v).DecodeAllRecording(dict, out, out_capacity, before.get());
+  if (w != v.decoded_bytes) Bad("page tokens do not add up to its decoded size");
+  // decoded_bytes is below 2^31, so no position was truncated.
+  before[v.num_codes] = static_cast<uint32_t>(w);
   offsets[0] = 0;
-  for (uint64_t r = 0; r < v.num_rows; ++r) {
-    if (r % kRowIndexStride == 0 &&
-        ReadValue(v.index, v.index_size, r / kRowIndexStride, v.index_bits) != code) {
-      Bad("page row index does not match its code counts");
-    }
-    const uint32_t n = counts.Next();
-    if (n > v.num_codes - code) Bad("page code counts exceed its code count");
-    code += n;
-    for (uint32_t k = 0; k < n; ++k) {
-      const uint32_t c = codes.Next();
-      if (c >= dict.num_tokens()) Bad("page code is outside the dictionary");
-      bytes += dict.lens[c];
-    }
-    if (bytes > v.decoded_bytes) Bad("page decodes past its decoded size");
-    offsets[r + 1] = static_cast<int32_t>(bytes);
-  }
-  if (code != v.num_codes || bytes != v.decoded_bytes) {
-    Bad("page totals do not match its header");
-  }
-  const size_t w = CodeStream(v).DecodeAll(dict, out, out_capacity);
-  if (w != v.decoded_bytes) Bad("page decoded to the wrong size");
+  for (uint64_t r = 0; r < v.num_rows; ++r)
+    offsets[r + 1] = static_cast<int32_t>(before[ends[r]]);
   return w;
 }
 
 size_t DecodeRow(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
                  size_t row, uint8_t* out, size_t out_capacity) {
-  const PageView v = ParsePage(page, page_size, dict.num_tokens());
+  return DecodeRow(dict, ParsePage(page, page_size, dict.num_tokens()), row, out,
+                   out_capacity);
+}
+
+size_t DecodeRow(const StridedDictionary& dict, const PageView& v, size_t row,
+                 uint8_t* out, size_t out_capacity) {
+  if (v.code_bits != CodeWidth(dict.num_tokens()))
+    Bad("dictionary does not match the page");
   if (row >= v.num_rows) Bad("page row is out of range");
   const uint64_t block = row / kRowIndexStride;
   uint64_t first = ReadValue(v.index, v.index_size, block, v.index_bits);
