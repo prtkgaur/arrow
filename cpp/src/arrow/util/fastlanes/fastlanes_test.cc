@@ -256,14 +256,17 @@ struct DeltaBlock {
 
 }  // namespace
 
-TEST(FastLanesDelta, PrefixSumAndUntransposeMatchesASumDownEachRun) {
+TEST(FastLanesDelta, FusedDecodeMatchesTheUnfusedDecodeAtEveryWidth) {
   for (uint8_t bit_width = 1; bit_width <= 32; ++bit_width) {
     SCOPED_TRACE("width " + std::to_string(bit_width));
     const DeltaBlock block(bit_width);
-    std::vector<uint32_t> grid(kBlockSize), out(kBlockSize);
+    std::vector<uint32_t> grid(kBlockSize), unfused(kBlockSize), fused(kBlockSize);
     UnpackBlock(bit_width, Bytes(block.packed), grid.data(), block.frame);
-    PrefixSumAndUntranspose(grid.data(), block.bases.data(), out.data());
-    ASSERT_EQ(out, block.values);
+    PrefixSumAndUntranspose(grid.data(), block.bases.data(), unfused.data());
+    FusedDecode(bit_width, Bytes(block.packed), block.frame, block.bases.data(),
+                fused.data());
+    ASSERT_EQ(unfused, block.values);
+    ASSERT_EQ(fused, block.values);
   }
 }
 
