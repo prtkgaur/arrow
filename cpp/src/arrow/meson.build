@@ -193,6 +193,7 @@ arrow_util_srcs = [
     'util/delimiting.cc',
     'util/dict_util.cc',
     'util/fastlanes/fastlanes.cc',
+    'util/fastlanes/fastlanes_baseline.cc',
     'util/fixed_width_internal.cc',
     'util/float16.cc',
     'util/formatting.cc',
