@@ -247,6 +247,7 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
   // `values` in file order.
   T grid[sizeof(T) == 4 ? fastlanes::kBlockSize : 1];
   T* work = use_fl_order ? grid : values;
+  bool fused = false;
 
   // Width 0 without exceptions. An FL_ORDER vector takes the general path, since
   // each lane starts from its own base.
@@ -279,8 +280,17 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
     if (use_fl_order) {
       if constexpr (sizeof(T) == 4) {
         ContainerWords words;
-        fastlanes::UnpackBlock(info.bit_width(), words.Native(read_ptr, info.bit_width()),
-                               reinterpret_cast<uint32_t*>(work), unsigned_for);
+        if (info.num_exceptions() == 0) {
+          // Without exceptions nothing is patched between unpack and sum.
+          fastlanes::FusedDecode(info.bit_width(),
+                                 words.Native(read_ptr, info.bit_width()), unsigned_for,
+                                 lane_bases, reinterpret_cast<uint32_t*>(values));
+          fused = true;
+        } else {
+          fastlanes::UnpackBlock(info.bit_width(),
+                                 words.Native(read_ptr, info.bit_width()),
+                                 reinterpret_cast<uint32_t*>(work), unsigned_for);
+        }
       }
     } else if (unsigned_for == 0) {
       // Frame 0: unpack into the output, whose bits are the same as UnsignedT's.
@@ -340,8 +350,10 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
   // differences did.
   if (use_fl_order) {
     if constexpr (sizeof(T) == 4) {
-      fastlanes::PrefixSumAndUntranspose(reinterpret_cast<uint32_t*>(work), lane_bases,
-                                         reinterpret_cast<uint32_t*>(values));
+      if (!fused) {
+        fastlanes::PrefixSumAndUntranspose(reinterpret_cast<uint32_t*>(work), lane_bases,
+                                           reinterpret_cast<uint32_t*>(values));
+      }
     }
   } else if (info.is_delta()) {
     auto acc = static_cast<UnsignedT>(start_value);

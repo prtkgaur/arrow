@@ -28,6 +28,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 #include "arrow/util/macros.h"
 
@@ -55,6 +56,24 @@ inline uint32_t LoadWord(const uint8_t* packed, int word) {
 
 inline void StoreWord(uint8_t* packed, int word, uint32_t value) {
   std::memcpy(packed + word * sizeof(uint32_t), &value, sizeof(value));
+}
+
+/// \brief Call `f` with each of `Ks` as a compile-time constant.
+template <typename F, int... Ks>
+ARROW_FORCE_INLINE void Unroll(F&& f, std::integer_sequence<int, Ks...>) {
+  (f(std::integral_constant<int, Ks>{}), ...);
+}
+
+/// \brief Row `kRow` of lane `lane` of a block packed at `kBitWidth` bits.
+template <int kBitWidth, int kRow>
+ARROW_FORCE_INLINE uint32_t ExtractValue(const uint8_t* ARROW_RESTRICT packed, int lane) {
+  constexpr int kWord = kRow * kBitWidth / 32;
+  constexpr int kShift = kRow * kBitWidth % 32;
+  uint32_t v = LoadWord(packed, kWord * kLanes + lane) >> kShift;
+  if constexpr (kShift + kBitWidth > 32) {
+    v |= LoadWord(packed, (kWord + 1) * kLanes + lane) << (32 - kShift);
+  }
+  return v & LowBits(kBitWidth);
 }
 
 /// \brief Pack 1024 values, each below 2^kBitWidth, in the order given.

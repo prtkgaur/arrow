@@ -39,6 +39,7 @@ namespace {
 // load against every store at run time.
 using PackFn = void (*)(const uint32_t*, uint8_t*);
 using UnpackFn = void (*)(const uint8_t*, uint32_t*, uint32_t);
+using FusedDecodeFn = void (*)(const uint8_t*, uint32_t, const uint32_t*, uint32_t*);
 
 template <int kBitWidth>
 void PackThunk(const uint32_t* ARROW_RESTRICT in, uint8_t* ARROW_RESTRICT out) {
@@ -51,6 +52,13 @@ void UnpackThunk(const uint8_t* ARROW_RESTRICT packed, uint32_t* ARROW_RESTRICT 
   detail::UnpackBlock<kBitWidth, kHasFrame>(packed, grid, frame);
 }
 
+template <int kBitWidth>
+void FusedDecodeThunk(const uint8_t* ARROW_RESTRICT packed, uint32_t frame,
+                      const uint32_t* ARROW_RESTRICT bases,
+                      uint32_t* ARROW_RESTRICT out) {
+  detail::FusedDecode<kBitWidth>(packed, frame, bases, out);
+}
+
 template <int... I>
 constexpr std::array<PackFn, 33> MakePackTable(std::integer_sequence<int, I...>) {
   return {nullptr, &PackThunk<I + 1>...};
@@ -59,6 +67,12 @@ constexpr std::array<PackFn, 33> MakePackTable(std::integer_sequence<int, I...>)
 template <bool kHasFrame, int... I>
 constexpr std::array<UnpackFn, 33> MakeUnpackTable(std::integer_sequence<int, I...>) {
   return {nullptr, &UnpackThunk<I + 1, kHasFrame>...};
+}
+
+template <int... I>
+constexpr std::array<FusedDecodeFn, 33> MakeFusedDecodeTable(
+    std::integer_sequence<int, I...>) {
+  return {nullptr, &FusedDecodeThunk<I + 1>...};
 }
 
 }  // namespace
@@ -87,6 +101,14 @@ void UnpackBlock(uint8_t bit_width, const uint8_t* packed, uint32_t* grid,
 
 void PrefixSumAndUntranspose(uint32_t* grid, const uint32_t* bases, uint32_t* out) {
   detail::PrefixSumAndUntranspose(grid, bases, out);
+}
+
+void FusedDecode(uint8_t bit_width, const uint8_t* packed, uint32_t frame,
+                 const uint32_t* bases, uint32_t* out) {
+  static constexpr auto kFused =
+      MakeFusedDecodeTable(std::make_integer_sequence<int, 32>{});
+  ARROW_DCHECK(bit_width >= 1 && bit_width <= 32);
+  kFused[bit_width](packed, frame, bases, out);
 }
 
 }  // namespace arrow::util::fastlanes

@@ -41,4 +41,10 @@ ARROW_EXPORT void UnpackBlock(uint8_t bit_width, const uint8_t* packed, uint32_t
 ARROW_EXPORT void PrefixSumAndUntranspose(uint32_t* grid, const uint32_t* bases,
                                           uint32_t* out);
 
+/// \brief Unpack a block packed at `bit_width` bits, add `frame` to every
+/// residual, and store the running sums from `bases` to `out` in file order, in
+/// one pass.
+ARROW_EXPORT void FusedDecode(uint8_t bit_width, const uint8_t* packed, uint32_t frame,
+                              const uint32_t* bases, uint32_t* out);
+
 }  // namespace arrow::util::fastlanes
