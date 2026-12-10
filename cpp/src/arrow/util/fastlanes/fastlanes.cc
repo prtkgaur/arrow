@@ -21,8 +21,9 @@
 #include <cstdint>
 #include <utility>
 
+#include "arrow/util/dispatch_internal.h"
 #include "arrow/util/fastlanes/fastlanes_container_internal.h"
-#include "arrow/util/fastlanes/fastlanes_delta_internal.h"
+#include "arrow/util/fastlanes/fastlanes_dispatch_internal.h"
 #include "arrow/util/logging.h"
 #include "arrow/util/macros.h"
 
@@ -38,25 +39,10 @@ namespace {
 // kernel inlined into a caller whose pointers lack them, and then checks every
 // load against every store at run time.
 using PackFn = void (*)(const uint32_t*, uint8_t*);
-using UnpackFn = void (*)(const uint8_t*, uint32_t*, uint32_t);
-using FusedDecodeFn = void (*)(const uint8_t*, uint32_t, const uint32_t*, uint32_t*);
 
 template <int kBitWidth>
 void PackThunk(const uint32_t* ARROW_RESTRICT in, uint8_t* ARROW_RESTRICT out) {
   detail::PackBlock<kBitWidth>(in, out);
-}
-
-template <int kBitWidth, bool kHasFrame>
-void UnpackThunk(const uint8_t* ARROW_RESTRICT packed, uint32_t* ARROW_RESTRICT grid,
-                 uint32_t frame) {
-  detail::UnpackBlock<kBitWidth, kHasFrame>(packed, grid, frame);
-}
-
-template <int kBitWidth>
-void FusedDecodeThunk(const uint8_t* ARROW_RESTRICT packed, uint32_t frame,
-                      const uint32_t* ARROW_RESTRICT bases,
-                      uint32_t* ARROW_RESTRICT out) {
-  detail::FusedDecode<kBitWidth>(packed, frame, bases, out);
 }
 
 template <int... I>
@@ -64,16 +50,35 @@ constexpr std::array<PackFn, 33> MakePackTable(std::integer_sequence<int, I...>)
   return {nullptr, &PackThunk<I + 1>...};
 }
 
-template <bool kHasFrame, int... I>
-constexpr std::array<UnpackFn, 33> MakeUnpackTable(std::integer_sequence<int, I...>) {
-  return {nullptr, &UnpackThunk<I + 1, kHasFrame>...};
-}
+// A target exists only in a build that compiles it for runtime dispatch, which
+// is narrower than the condition under which Arrow's own dispatch macros name an
+// instruction set, so the targets are gated on the macros that decide whether
+// the target was built.
+#if defined(ARROW_HAVE_RUNTIME_AVX2)
+#  define ARROW_FASTLANES_TARGET_AVX2(func) ARROW_DISPATCH_TARGET_AVX2(func)
+#else
+#  define ARROW_FASTLANES_TARGET_AVX2(func)
+#endif
 
-template <int... I>
-constexpr std::array<FusedDecodeFn, 33> MakeFusedDecodeTable(
-    std::integer_sequence<int, I...>) {
-  return {nullptr, &FusedDecodeThunk<I + 1>...};
-}
+// clang-format off
+#define ARROW_FASTLANES_DISPATCH(Name, Fn)                \
+  struct Name {                                           \
+    using FunctionType = decltype(&Fn##Baseline);         \
+    static constexpr auto targets() {                     \
+      return std::array{                                  \
+          ARROW_DISPATCH_TARGET_NONE(&Fn##Baseline)       \
+          ARROW_FASTLANES_TARGET_AVX2(&Fn##Avx2)          \
+      };                                                  \
+    }                                                     \
+  };
+// clang-format on
+
+ARROW_FASTLANES_DISPATCH(UnpackBlockDynamicFunction, UnpackBlock)
+ARROW_FASTLANES_DISPATCH(PrefixSumAndUntransposeDynamicFunction, PrefixSumAndUntranspose)
+ARROW_FASTLANES_DISPATCH(FusedDecodeDynamicFunction, FusedDecode)
+
+#undef ARROW_FASTLANES_DISPATCH
+#undef ARROW_FASTLANES_TARGET_AVX2
 
 }  // namespace
 
@@ -83,32 +88,22 @@ void PackBlock(uint8_t bit_width, const uint32_t* in, uint8_t* out) {
   kPack[bit_width](in, out);
 }
 
-// The table choice is made here rather than in the kernel, so that the kernels
-// without a frame carry no test in their inner loop.
 void UnpackBlock(uint8_t bit_width, const uint8_t* packed, uint32_t* grid,
                  uint32_t frame) {
-  static constexpr auto kUnpack =
-      MakeUnpackTable</*kHasFrame=*/false>(std::make_integer_sequence<int, 32>{});
-  static constexpr auto kUnpackWithFrame =
-      MakeUnpackTable</*kHasFrame=*/true>(std::make_integer_sequence<int, 32>{});
-  ARROW_DCHECK(bit_width >= 1 && bit_width <= 32);
-  if (frame == 0) {
-    kUnpack[bit_width](packed, grid, 0);
-  } else {
-    kUnpackWithFrame[bit_width](packed, grid, frame);
-  }
+  static const ::arrow::internal::DynamicDispatch<UnpackBlockDynamicFunction> dispatch;
+  dispatch(bit_width, packed, grid, frame);
 }
 
 void PrefixSumAndUntranspose(uint32_t* grid, const uint32_t* bases, uint32_t* out) {
-  detail::PrefixSumAndUntranspose(grid, bases, out);
+  static const ::arrow::internal::DynamicDispatch<PrefixSumAndUntransposeDynamicFunction>
+      dispatch;
+  dispatch(grid, bases, out);
 }
 
 void FusedDecode(uint8_t bit_width, const uint8_t* packed, uint32_t frame,
                  const uint32_t* bases, uint32_t* out) {
-  static constexpr auto kFused =
-      MakeFusedDecodeTable(std::make_integer_sequence<int, 32>{});
-  ARROW_DCHECK(bit_width >= 1 && bit_width <= 32);
-  kFused[bit_width](packed, frame, bases, out);
+  static const ::arrow::internal::DynamicDispatch<FusedDecodeDynamicFunction> dispatch;
+  dispatch(bit_width, packed, frame, bases, out);
 }
 
 }  // namespace arrow::util::fastlanes
