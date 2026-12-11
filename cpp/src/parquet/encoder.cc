@@ -1966,13 +1966,18 @@ class FsstEncoder : public EncoderImpl, virtual public TypedEncoder<ByteArrayTyp
 // is coded as FlushValues cuts it. The held copy counts against the writer's memory pool.
 
 std::atomic<int64_t> g_onpair_hold_limit{int64_t{64} << 20};
+// Set only by SetOnPairWidthsForTesting, before encoders are made.
+std::vector<uint8_t> g_onpair_widths;
 
 class OnPairEncoder : public EncoderImpl,
                       virtual public TypedEncoder<ByteArrayType>,
                       public OnPairChunkEncoder {
  public:
   explicit OnPairEncoder(const ColumnDescriptor* descr, MemoryPool* pool)
-      : EncoderImpl(descr, Encoding::ONPAIR, pool), bytes_(pool), offsets_(pool) {
+      : EncoderImpl(descr, Encoding::ONPAIR, pool),
+        bytes_(pool),
+        offsets_(pool),
+        widths_(g_onpair_widths) {
     PARQUET_THROW_NOT_OK(offsets_.Append(0));
   }
 
@@ -2043,6 +2048,7 @@ class OnPairEncoder : public EncoderImpl,
 
   void Train(bool whole_chunk) override {
     onpair::BudgetSearchOptions opts;
+    if (!widths_.empty()) opts.budgets = widths_;
     if (!whole_chunk) {
       // Values still to come may hold any byte.
       opts.base.prune_absent_literals = false;
@@ -2151,6 +2157,7 @@ class OnPairEncoder : public EncoderImpl,
 
   ::arrow::BufferBuilder bytes_;
   ::arrow::TypedBufferBuilder<uint32_t> offsets_;
+  const std::vector<uint8_t> widths_;  // empty: the library's 12 and 16
   std::vector<int64_t> page_ends_;
   int64_t page_bytes_ = 0;
   int64_t page_values_ = 0;
@@ -2171,6 +2178,10 @@ class OnPairEncoder : public EncoderImpl,
 int64_t OnPairHoldLimit() { return g_onpair_hold_limit.load(); }
 
 void SetOnPairHoldLimitForTesting(int64_t bytes) { g_onpair_hold_limit.store(bytes); }
+
+void SetOnPairWidthsForTesting(std::vector<uint8_t> widths) {
+  g_onpair_widths = std::move(widths);
+}
 
 std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encoding,
                                      bool use_dictionary, const ColumnDescriptor* descr,

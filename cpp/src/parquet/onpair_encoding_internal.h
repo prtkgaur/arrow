@@ -36,6 +36,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "parquet/encoding.h"
 #include "parquet/platform.h"
@@ -84,6 +85,11 @@ int64_t OnPairHoldLimit();
 
 /// For tests and benchmarks: the hold limit of encoders made after this call.
 void SetOnPairHoldLimitForTesting(int64_t bytes);
+
+/// For benchmarks: the code widths, in bits, that encoders made after this call train
+/// before keeping the one that stores the chunk smallest. 12 and 16 by default; empty
+/// restores the default.
+void SetOnPairWidthsForTesting(std::vector<uint8_t> widths);
 
 /// A decoder for ONPAIR data pages against the dictionary page body `dictionary`.
 std::unique_ptr<TypedDecoder<ByteArrayType>> MakeOnPairDecoder(

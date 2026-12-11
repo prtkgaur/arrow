@@ -30,6 +30,9 @@
 //                               file_bytes and, for ONPAIR, onpair_tokens
 //   Read/<corpus>/<encoding>    bytes_per_second of raw values decoded into Arrow
 //
+// ONPAIR-8-16 is ONPAIR training every code width from 8 to 16 bits and keeping the
+// smallest, against the writer's 12 and 16.
+//
 // Usage: onpair_parquet_benchmark [--onpair-hold-bytes=N] <corpus>...
 //        [Google Benchmark flags]
 //
@@ -65,6 +68,8 @@ struct Setting {
   // RLE_DICTIONARY first, falling back to `encoding` once the dictionary page passes
   // the writer's 1 MiB default, as Parquet's writer does by default.
   bool dictionary = false;
+  // ONPAIR training every code width from 8 to 16 bits instead of 12 and 16.
+  bool all_widths = false;
 };
 
 const Setting kSettings[] = {
@@ -77,6 +82,8 @@ const Setting kSettings[] = {
     {"DBA+zstd", parquet::Encoding::DELTA_BYTE_ARRAY, parquet::Compression::ZSTD},
     {"FSST", parquet::Encoding::FSST, parquet::Compression::UNCOMPRESSED},
     {"ONPAIR", parquet::Encoding::ONPAIR, parquet::Compression::UNCOMPRESSED},
+    {"ONPAIR-8-16", parquet::Encoding::ONPAIR, parquet::Compression::UNCOMPRESSED, false,
+     true},
 };
 
 struct Column {
@@ -107,6 +114,9 @@ std::shared_ptr<arrow::Buffer> Write(const Column& col, const Setting& s) {
                    ->compression(s.codec)
                    ->max_row_group_length(col.table->num_rows())
                    ->build();
+  parquet::SetOnPairWidthsForTesting(
+      s.all_widths ? std::vector<uint8_t>{8, 9, 10, 11, 12, 13, 14, 15, 16}
+                   : std::vector<uint8_t>{});
   auto sink = parquet::CreateOutputStream();
   PARQUET_THROW_NOT_OK(parquet::arrow::WriteTable(
       *col.table, arrow::default_memory_pool(), sink, col.table->num_rows(), props));
