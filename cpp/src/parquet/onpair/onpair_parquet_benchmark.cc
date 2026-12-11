@@ -1,0 +1,148 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+// A string column through Parquet's own writer and reader, for each encoding: the
+// file it writes, the time to write it and the time to read it back into an Arrow
+// array. Unlike random_access_benchmark, which lays the pages out itself, every byte
+// here is a real Parquet file, page headers, levels and metadata included, and OnPair
+// trains with the library's defaults, as a writer would.
+//
+// Each corpus file on the command line becomes one required string column in one row
+// group, with the writer's default 1 MiB pages and no RLE_DICTIONARY, and registers
+//
+//   Write/<corpus>/<encoding>   bytes_per_second of raw values; counters ratio and
+//                               file_bytes
+//   Read/<corpus>/<encoding>    bytes_per_second of raw values decoded into Arrow
+//
+// Usage: onpair_parquet_benchmark <corpus>... [Google Benchmark flags]
+
+#include <benchmark/benchmark.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "arrow/array/array_binary.h"
+#include "arrow/buffer.h"
+#include "arrow/io/memory.h"
+#include "arrow/table.h"
+#include "parquet/arrow/reader.h"
+#include "parquet/arrow/writer.h"
+#include "parquet/onpair/bench_common.h"
+#include "parquet/properties.h"
+
+namespace {
+
+struct Setting {
+  const char* name;
+  parquet::Encoding::type encoding;
+  parquet::Compression::type codec;
+};
+
+const Setting kSettings[] = {
+    {"PLAIN", parquet::Encoding::PLAIN, parquet::Compression::UNCOMPRESSED},
+    {"PLAIN+zstd", parquet::Encoding::PLAIN, parquet::Compression::ZSTD},
+    {"PLAIN+lz4", parquet::Encoding::PLAIN, parquet::Compression::LZ4},
+    {"DLBA+zstd", parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY, parquet::Compression::ZSTD},
+    {"DBA+zstd", parquet::Encoding::DELTA_BYTE_ARRAY, parquet::Compression::ZSTD},
+    {"FSST", parquet::Encoding::FSST, parquet::Compression::UNCOMPRESSED},
+    {"ONPAIR", parquet::Encoding::ONPAIR, parquet::Compression::UNCOMPRESSED},
+};
+
+struct Column {
+  std::string name;
+  int64_t raw_bytes;
+  std::shared_ptr<arrow::Table> table;
+};
+
+Column Load(const std::string& path) {
+  bench::Corpus c = bench::ReadCorpus(path);
+  const int64_t n = static_cast<int64_t>(c.n_rows());
+  auto data = arrow::Buffer::FromVector(std::move(c.bytes));
+  std::vector<int32_t> offsets(c.offsets.begin(), c.offsets.end());
+  auto values = std::make_shared<arrow::StringArray>(
+      n, arrow::Buffer::FromVector(std::move(offsets)), data);
+  auto schema = arrow::schema({arrow::field("s", arrow::utf8(), /*nullable=*/false)});
+  return {c.name, data->size(), arrow::Table::Make(schema, {values})};
+}
+
+std::shared_ptr<arrow::Buffer> Write(const Column& col, const Setting& s) {
+  auto props = parquet::WriterProperties::Builder()
+                   .disable_dictionary()
+                   ->encoding(s.encoding)
+                   ->compression(s.codec)
+                   ->max_row_group_length(col.table->num_rows())
+                   ->build();
+  auto sink = parquet::CreateOutputStream();
+  PARQUET_THROW_NOT_OK(parquet::arrow::WriteTable(
+      *col.table, arrow::default_memory_pool(), sink, col.table->num_rows(), props));
+  PARQUET_ASSIGN_OR_THROW(auto file, sink->Finish());
+  return file;
+}
+
+std::shared_ptr<arrow::Table> Read(const std::shared_ptr<arrow::Buffer>& file) {
+  std::unique_ptr<parquet::arrow::FileReader> reader;
+  PARQUET_ASSIGN_OR_THROW(
+      reader, parquet::arrow::OpenFile(std::make_shared<arrow::io::BufferReader>(file),
+                                       arrow::default_memory_pool()));
+  std::shared_ptr<arrow::Table> out;
+  PARQUET_THROW_NOT_OK(reader->ReadTable(&out));
+  return out;
+}
+
+void Register(std::shared_ptr<Column> col) {
+  for (const Setting& s : kSettings) {
+    if (!parquet::IsCodecSupported(s.codec)) continue;
+    // Write once up front to check the round trip and record the file size.
+    auto file = std::make_shared<std::shared_ptr<arrow::Buffer>>(Write(*col, s));
+    if (!Read(*file)->column(0)->Equals(*col->table->column(0))) {
+      std::fprintf(stderr, "%s %s: the file does not read back\n", col->name.c_str(),
+                   s.name);
+      std::exit(1);
+    }
+    const double ratio =
+        static_cast<double>(col->raw_bytes) / static_cast<double>((*file)->size());
+    const double file_bytes = static_cast<double>((*file)->size());
+    benchmark::RegisterBenchmark(
+        ("Write/" + col->name + "/" + s.name).c_str(),
+        [col, s, ratio, file_bytes](benchmark::State& state) {
+          for (auto _ : state) benchmark::DoNotOptimize(Write(*col, s));
+          state.SetBytesProcessed(state.iterations() * col->raw_bytes);
+          state.counters["ratio"] = ratio;
+          state.counters["file_bytes"] = file_bytes;
+        });
+    benchmark::RegisterBenchmark(
+        ("Read/" + col->name + "/" + s.name).c_str(),
+        [col, file](benchmark::State& state) {
+          for (auto _ : state) {
+            benchmark::DoNotOptimize(Read(*file));
+            benchmark::ClobberMemory();
+          }
+          state.SetBytesProcessed(state.iterations() * col->raw_bytes);
+        });
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  benchmark::Initialize(&argc, argv);
+  for (int i = 1; i < argc; ++i) Register(std::make_shared<Column>(Load(argv[i])));
+  benchmark::RunSpecifiedBenchmarks();
+  benchmark::Shutdown();
+  return 0;
+}
