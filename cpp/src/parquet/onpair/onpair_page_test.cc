@@ -462,6 +462,24 @@ void WriteFixtures(const std::string& dir) {
   }
 }
 
+// Fuzz seeds for onpair_page_fuzz: each fixture page after its dictionary, behind the
+// dictionary's size in two bytes.
+void WriteFuzzSeeds(const std::string& dir) {
+  for (const Fixture& fx : Fixtures()) {
+    const std::vector<uint8_t> dict = op::SerializeDictionary(fx.col.dict);
+    size_t k = 0;
+    for (size_t first = 0; first < fx.col.num_rows(); first += fx.rows_per_page, ++k) {
+      const size_t n = std::min(fx.rows_per_page, fx.col.num_rows() - first);
+      std::vector<uint8_t> seed{static_cast<uint8_t>(dict.size()),
+                                static_cast<uint8_t>(dict.size() >> 8)};
+      seed.insert(seed.end(), dict.begin(), dict.end());
+      const std::vector<uint8_t> page = op::EncodePage(fx.col, first, n);
+      seed.insert(seed.end(), page.begin(), page.end());
+      WriteFile(dir + "/" + fx.name + "." + std::to_string(k), seed);
+    }
+  }
+}
+
 void TestFixtures(const std::string& dir) {
   if (dir.empty()) {
     Fail("fixtures", "ONPAIR_FIXTURE_DIR is not set");
@@ -511,6 +529,10 @@ void TestFixtures(const std::string& dir) {
 int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == "--write-fixtures") {
     WriteFixtures(argv[2]);
+    return 0;
+  }
+  if (argc == 3 && std::string(argv[1]) == "--write-fuzz-seeds") {
+    WriteFuzzSeeds(argv[2]);
     return 0;
   }
   TestFixtures(ONPAIR_FIXTURE_DIR);

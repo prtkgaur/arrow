@@ -477,7 +477,7 @@ add_parquet_test(schema_test)
 # OnPair is an evaluation codec rather than a Parquet encoding. Keep its
 # implementation and standalone checks out of the installed Parquet library,
 # while ensuring that the maintained evaluation code is built by CI.
-if(ARROW_BUILD_TESTS OR ARROW_BUILD_BENCHMARKS)
+if(ARROW_BUILD_TESTS OR ARROW_BUILD_BENCHMARKS OR ARROW_FUZZING)
   add_library(parquet_onpair_experimental STATIC onpair/onpair.cc onpair/onpair_page.cc)
   target_include_directories(parquet_onpair_experimental
                              PUBLIC ${CMAKE_SOURCE_DIR}/src)
@@ -513,6 +513,11 @@ if(ARROW_BUILD_TESTS)
                      ${CMAKE_CURRENT_SOURCE_DIR}/onpair/fixtures)
     set_tests_properties(parquet-onpair-reference-decoder PROPERTIES LABELS parquet-tests)
   endif()
+endif()
+
+if(ARROW_FUZZING)
+  set(LINK_LIBS parquet_onpair_experimental)
+  add_fuzz_target(onpair/onpair_page_fuzz PREFIX parquet)
 endif()
 
 if(ARROW_BUILD_BENCHMARKS AND TARGET LZ4::lz4 AND ARROW_ZSTD_LIBZSTD)
