@@ -32,6 +32,7 @@
 #include "arrow/array/array_binary.h"
 #include "arrow/array/array_dict.h"
 #include "arrow/array/builder_binary.h"
+#include "arrow/array/builder_nested.h"
 #include "arrow/io/memory.h"
 #include "arrow/table.h"
 #include "arrow/testing/gtest_util.h"
@@ -430,6 +431,67 @@ TEST(OnPair, NeverLargerThanPlain) {
           << values->type()->ToString() << " " << static_cast<int>(codec);
       ::arrow::AssertTablesEqual(*table, *Read(onpair));
     }
+  }
+}
+
+// Repeated and nested strings: lists with nulls, empty lists and null elements, and
+// a string inside an optional struct, across pages and row groups.
+TEST(OnPair, ListAndStructColumns) {
+  auto strings = std::make_shared<::arrow::StringBuilder>();
+  ::arrow::ListBuilder lists(::arrow::default_memory_pool(), strings);
+  std::mt19937 rng(5);
+  for (int i = 0; i < 8000; ++i) {
+    if (i % 11 == 0) {
+      ARROW_EXPECT_OK(lists.AppendNull());
+      continue;
+    }
+    ARROW_EXPECT_OK(lists.Append());
+    for (int k = 0; k < static_cast<int>(rng() % 5); ++k) {
+      if ((i + k) % 7 == 0) {
+        ARROW_EXPECT_OK(strings->AppendNull());
+      } else {
+        ARROW_EXPECT_OK(strings->Append("value " + std::to_string((i * 31 + k) % 997)));
+      }
+    }
+  }
+  std::shared_ptr<::arrow::Array> list_values;
+  ARROW_EXPECT_OK(lists.Finish(&list_values));
+
+  auto inner = TextColumn(8000, /*nulls=*/true);
+  std::vector<bool> valid(8000);
+  for (int i = 0; i < 8000; ++i) valid[i] = i % 13 != 0;
+  ::arrow::TypedBufferBuilder<bool> bits;
+  ARROW_EXPECT_OK(bits.Append(valid.size(), true));
+  std::shared_ptr<::arrow::Buffer> validity;
+  {
+    ::arrow::TypedBufferBuilder<bool> b;
+    for (bool v : valid) ARROW_EXPECT_OK(b.Append(v));
+    ARROW_EXPECT_OK(b.Finish(&validity));
+  }
+  auto struct_type = ::arrow::struct_({::arrow::field("s", ::arrow::utf8())});
+  auto struct_values = std::make_shared<::arrow::StructArray>(
+      struct_type, 8000, std::vector<std::shared_ptr<::arrow::Array>>{inner}, validity);
+
+  auto schema = ::arrow::schema(
+      {::arrow::field("l", list_values->type()), ::arrow::field("t", struct_type)});
+  auto table = Table::Make(schema, {list_values, struct_values});
+  for (auto version : {ParquetDataPageVersion::V1, ParquetDataPageVersion::V2}) {
+    auto props = WriterProperties::Builder()
+                     .encoding(Encoding::ONPAIR)
+                     ->data_page_version(version)
+                     ->data_pagesize(4096)
+                     ->max_row_group_length(3000)
+                     ->build();
+    auto file = Write(*table, props);
+    auto reader = OpenFile(file);
+    for (int c = 0; c < 2; ++c) {
+      const auto chunk = reader->metadata()->RowGroup(0)->ColumnChunk(c);
+      const auto& encodings = chunk->encodings();
+      EXPECT_NE(std::find(encodings.begin(), encodings.end(), Encoding::ONPAIR),
+                encodings.end())
+          << "column " << c;
+    }
+    ::arrow::AssertTablesEqual(*table, *Read(file));
   }
 }
 
