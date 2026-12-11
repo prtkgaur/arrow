@@ -34,6 +34,7 @@
 #include "arrow/array/builder_binary.h"
 #include "arrow/array/builder_nested.h"
 #include "arrow/io/memory.h"
+#include "arrow/memory_pool.h"
 #include "arrow/table.h"
 #include "arrow/testing/gtest_util.h"
 #include "parquet/arrow/reader.h"
@@ -377,6 +378,31 @@ TEST(OnPair, CompressedChunks) {
     ExpectOnPairPages(file, 1);
     ::arrow::AssertTablesEqual(*table, *Read(file));
   }
+}
+
+// The hold limit counts everything held, offsets included: 2 million empty values
+// have no value bytes, but holding them all would keep 8 MB of offsets. With a
+// 256 KiB limit the writer trains early and its pool never comes near that.
+TEST(OnPair, HoldLimitCountsOffsets) {
+  HoldLimit limit(256 << 10);
+  const int64_t n = 2000000;
+  std::vector<int32_t> zeros(n + 1, 0);
+  auto values = std::make_shared<::arrow::StringArray>(
+      n, ::arrow::Buffer::FromVector(std::move(zeros)), ::arrow::Buffer::FromString(""));
+  auto table = OneColumn(values, /*nullable=*/false);
+  // The writer's buffers come from the properties' pool.
+  ::arrow::ProxyMemoryPool pool(::arrow::default_memory_pool());
+  auto props = WriterProperties::Builder()
+                   .memory_pool(&pool)
+                   ->encoding("s", Encoding::ONPAIR)
+                   ->data_pagesize(64 << 10)
+                   ->max_row_group_length(n)
+                   ->build();
+  auto sink = CreateOutputStream();
+  PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(*table, &pool, sink, n, props));
+  PARQUET_ASSIGN_OR_THROW(auto file, sink->Finish());
+  EXPECT_LT(pool.max_memory(), int64_t{3} << 20);
+  ::arrow::AssertTablesEqual(*table, *Read(file));
 }
 
 // The prefix decides: random bytes first make the chunk PLAIN, held pages and the

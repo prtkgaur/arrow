@@ -102,4 +102,7 @@ A writer chooses the dictionary, the code of each value and the count and index 
 reference writer trains the dictionary on the chunk's values, tokenizes each value by
 longest match, keeps a 12-bit or a 16-bit dictionary, whichever stores the chunk smaller,
 drops tokens no value uses, and writes c and x as the bits of the largest count and the
-largest index entry, at least 1. None of these choices affects how a page is read.
+largest index entry, at least 1. It holds at most 64 MiB of a chunk while it trains;
+past that the dictionary is trained on the chunk's first values, keeps every single-byte
+token so later values can be coded, and the first values also decide whether the chunk is
+written as OnPair or as PLAIN. None of these choices affects how a page is read.

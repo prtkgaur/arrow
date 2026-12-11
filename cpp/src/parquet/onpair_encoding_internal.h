@@ -19,12 +19,18 @@
 // layout onpair/OnPairFormat.md specifies.
 //
 // An OnPair column chunk has one dictionary, and no data page can be encoded before it
-// is trained. The encoder therefore holds the chunk's first values, up to
-// OnPairHoldLimit() bytes, and marks where each page ends; the column writer holds
-// each of those pages' levels and statistics. When the chunk closes, or the held values
-// reach the limit, the writer trains the dictionary on them and writes the dictionary
-// page and the held pages. Pages after that are encoded as they are cut, against the
-// same dictionary, so a chunk of any size holds at most the limit plus one page.
+// is trained. The encoder therefore holds the chunk's first values and marks where
+// each page ends; the column writer holds each of those pages' levels and statistics.
+// When the chunk closes, or what both hold reaches OnPairHoldLimit() bytes (value
+// bytes, their offsets, page boundaries, levels and statistics), the writer trains the
+// dictionary on the held values and writes the dictionary page and the held pages.
+// Pages after that are encoded as they are cut, against the same dictionary, so a
+// chunk of any size holds about the limit plus one page.
+//
+// The held values also decide between ONPAIR and PLAIN for the whole chunk, priced
+// after the column's compressor. A chunk larger than the limit is decided on its first
+// values only, so if the rest is distributed differently the chunk can end up larger
+// than it would be as PLAIN.
 
 #pragma once
 
@@ -45,8 +51,9 @@ class OnPairChunkEncoder {
   /// Whether the encoder still holds values for training.
   virtual bool holding() const = 0;
 
-  /// Whether the held values have reached OnPairHoldLimit().
-  virtual bool hold_limit_reached() const = 0;
+  /// Bytes the encoder holds while holding: the values, 4 bytes of offset each, and
+  /// the page boundaries.
+  virtual int64_t held_bytes() const = 0;
 
   /// Train the dictionary on the held values. With `whole_chunk`, nothing follows and
   /// the dictionary keeps only the tokens the chunk uses; otherwise it also keeps every

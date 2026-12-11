@@ -1959,11 +1959,11 @@ class FsstEncoder : public EncoderImpl, virtual public TypedEncoder<ByteArrayTyp
 // ----------------------------------------------------------------------
 // ONPAIR encoder
 //
-// Holds the chunk's first values, up to OnPairHoldLimit() bytes, for training, and
-// records where each page ends: while holding, FlushValues returns no bytes, and the
-// column writer asks for the held pages through OnPairChunkEncoder once the dictionary
-// is trained. After that each page is coded as FlushValues cuts it. The held copy
-// counts against the writer's memory pool.
+// Holds the chunk's first values for training, until the column writer sees what it
+// and the encoder hold reach OnPairHoldLimit() bytes, and records where each page ends:
+// while holding, FlushValues returns no bytes, and the column writer asks for the held
+// pages through OnPairChunkEncoder once the dictionary is trained. After that each page
+// is coded as FlushValues cuts it. The held copy counts against the writer's memory pool.
 
 std::atomic<int64_t> g_onpair_hold_limit{int64_t{64} << 20};
 
@@ -1972,10 +1972,7 @@ class OnPairEncoder : public EncoderImpl,
                       public OnPairChunkEncoder {
  public:
   explicit OnPairEncoder(const ColumnDescriptor* descr, MemoryPool* pool)
-      : EncoderImpl(descr, Encoding::ONPAIR, pool),
-        bytes_(pool),
-        offsets_(pool),
-        hold_limit_(OnPairHoldLimit()) {
+      : EncoderImpl(descr, Encoding::ONPAIR, pool), bytes_(pool), offsets_(pool) {
     PARQUET_THROW_NOT_OK(offsets_.Append(0));
   }
 
@@ -2038,8 +2035,10 @@ class OnPairEncoder : public EncoderImpl,
 
   bool holding() const override { return holding_; }
 
-  bool hold_limit_reached() const override {
-    return holding_ && bytes_.length() >= hold_limit_;
+  int64_t held_bytes() const override {
+    if (!holding_) return 0;
+    return bytes_.length() + offsets_.length() * static_cast<int64_t>(sizeof(uint32_t)) +
+           static_cast<int64_t>(page_ends_.size() * sizeof(int64_t));
   }
 
   void Train(bool whole_chunk) override {
@@ -2152,7 +2151,6 @@ class OnPairEncoder : public EncoderImpl,
 
   ::arrow::BufferBuilder bytes_;
   ::arrow::TypedBufferBuilder<uint32_t> offsets_;
-  const int64_t hold_limit_;
   std::vector<int64_t> page_ends_;
   int64_t page_bytes_ = 0;
   int64_t page_values_ = 0;

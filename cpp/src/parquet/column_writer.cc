@@ -847,11 +847,13 @@ class ColumnWriterImpl {
   void WriteHeldPage(const HeldPage& held, const std::shared_ptr<Buffer>& values,
                      Encoding::type encoding);
 
-  // Whether the OnPair encoder holds as many values as it may before training.
+  // Whether what the OnPair encoder and the held pages retain has reached
+  // OnPairHoldLimit().
   virtual bool OnPairHoldLimitReached() = 0;
   // Trains the OnPair dictionary on the held values and writes it and the held pages,
   // or writes them as PLAIN if that stores them smaller after compression. Later pages
-  // are then cut and written as for any encoding.
+  // are then cut and written as for any encoding, in the encoding the held pages chose:
+  // for a chunk above the hold limit the choice rests on its first values only.
   virtual void WriteHeldOnPairPages(bool whole_chunk) = 0;
 
   // The bytes `values` takes in a page once the column's compressor has run on it.
@@ -951,6 +953,8 @@ class ColumnWriterImpl {
   std::vector<std::unique_ptr<DataPage>> data_pages_;
 
   std::vector<HeldPage> held_pages_;
+  // Bytes the held pages retain: their levels, statistics and bookkeeping.
+  int64_t held_page_bytes_ = 0;
   // ONPAIR pages are being held for training.
   bool onpair_holding_ = false;
   // Whether an ONPAIR dictionary page was written, which the chunk metadata lists.
@@ -1076,6 +1080,9 @@ void ColumnWriterImpl::HoldPage(int64_t definition_levels_rle_size,
   held.num_rows = static_cast<int32_t>(num_buffered_rows_);
   held.first_row_index = rows_written_ - num_buffered_rows_;
   total_compressed_bytes_ += held.levels->size() + sizeof(format::PageHeader);
+  held_page_bytes_ += held.levels->size() +
+                      static_cast<int64_t>(held.stats.min().size() +
+                                           held.stats.max().size() + sizeof(HeldPage));
   held_pages_.push_back(std::move(held));
 }
 
@@ -1679,7 +1686,7 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
   }
 
   bool OnPairHoldLimitReached() override {
-    return onpair_encoder()->hold_limit_reached();
+    return onpair_encoder()->held_bytes() + held_page_bytes_ >= OnPairHoldLimit();
   }
 
   void WriteHeldOnPairPages(bool whole_chunk) override {
@@ -1713,6 +1720,7 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
                     encoding_);
     }
     held_pages_.clear();
+    held_page_bytes_ = 0;
     chunk->Stream(plain);
     onpair_holding_ = false;
   }
