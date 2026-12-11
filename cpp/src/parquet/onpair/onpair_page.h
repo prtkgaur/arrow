@@ -60,6 +60,11 @@ size_t SerializedDictionaryBytes(const CompactDictionary& dict);
 /// against `col.dict`.
 std::vector<uint8_t> EncodePage(const Column& col, size_t first_row, size_t num_rows);
 
+/// The same for `num_rows` rows whose codes are codes[row_offsets[i] ..
+/// row_offsets[i + 1]), against `dict`.
+std::vector<uint8_t> EncodePage(const CompactDictionary& dict, const uint16_t* codes,
+                                const uint32_t* row_offsets, size_t num_rows);
+
 /// Stored bytes of EncodePage(col, first_row, num_rows), without building it.
 size_t EncodedPageBytes(const Column& col, size_t first_row, size_t num_rows);
 

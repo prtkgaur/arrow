@@ -353,17 +353,24 @@ size_t EncodedPageBytes(const Column& col, size_t first_row, size_t num_rows) {
 }
 
 std::vector<uint8_t> EncodePage(const Column& col, size_t first_row, size_t num_rows) {
-  CheckDictionary(col.dict);
   CheckRows(col, first_row, num_rows);
   const uint32_t* ro = col.row_offsets.data() + first_row;
   if (ro[num_rows] > col.codes.size()) Bad("row offsets are outside the code stream");
+  return EncodePage(col.dict, col.codes.data(), ro, num_rows);
+}
+
+std::vector<uint8_t> EncodePage(const CompactDictionary& dict, const uint16_t* codes,
+                                const uint32_t* row_offsets, size_t num_rows) {
+  CheckDictionary(dict);
+  if (num_rows > kMaxPageRows) Bad("page has too many rows");
+  const uint32_t* ro = row_offsets;
   const LocatorWidths w = WidthsFor(ro, num_rows);
-  const size_t ntok = col.dict.num_tokens();
+  const size_t ntok = dict.num_tokens();
   const size_t code_bits = CodeWidth(ntok);
   uint64_t decoded = 0;
   for (uint32_t c = ro[0]; c < ro[num_rows]; ++c) {
-    if (col.codes[c] >= ntok) Bad("code is outside the dictionary");
-    decoded += col.dict.token_len(col.codes[c]);
+    if (codes[c] >= ntok) Bad("code is outside the dictionary");
+    decoded += dict.token_len(codes[c]);
   }
   if (decoded > kMaxPageDecodedBytes) Bad("page decodes to too many bytes");
   const uint64_t num_codes = ro[num_rows] - ro[0];
@@ -381,7 +388,7 @@ std::vector<uint8_t> EncodePage(const Column& col, size_t first_row, size_t num_
   for (size_t i = 0; i < num_rows; i += kRowIndexStride)
     bits.Put(ro[i] - ro[0], w.index_bits);
   bits.Finish();
-  for (uint32_t c = ro[0]; c < ro[num_rows]; ++c) bits.Put(col.codes[c], code_bits);
+  for (uint32_t c = ro[0]; c < ro[num_rows]; ++c) bits.Put(codes[c], code_bits);
   bits.Finish();
   return out;
 }

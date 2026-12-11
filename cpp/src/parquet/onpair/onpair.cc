@@ -927,14 +927,20 @@ Column Compress(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
     profile->tokenize_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   }
-  if (cfg.prune_unused_tokens) col = PruneUnusedTokens(std::move(col));
+  if (cfg.prune_unused_tokens)
+    col = PruneUnusedTokens(std::move(col), cfg.prune_keeps_literals);
   return col;
 }
 
-Column PruneUnusedTokens(Column col) {
+Column PruneUnusedTokens(Column col, bool keep_literals) {
   const size_t n = col.dict.num_tokens();
   std::vector<uint8_t> used(n, 0);
   for (uint16_t c : col.codes) used[c] = 1;
+  if (keep_literals) {
+    for (size_t t = 0; t < n; ++t) {
+      if (col.dict.token_len(static_cast<Token>(t)) == 1) used[t] = 1;
+    }
+  }
   std::vector<uint16_t> remap(n, 0);
   CompactDictionary dict;
   dict.offsets.push_back(0);
@@ -991,6 +997,42 @@ Column CompressWithTokens(const uint8_t* bytes, size_t bytes_len, const uint32_t
   col.row_offsets.reserve(num_rows + 1);
   EncodeStrings(bytes, offsets, num_rows, lpm, &col.codes, &col.row_offsets);
   return col;
+}
+
+struct DictionaryTokenizer::Impl {
+  CompactDictionary dict;
+  LongestPrefixMatcher lpm;
+  std::array<bool, 256> has_literal{};
+};
+
+DictionaryTokenizer::DictionaryTokenizer(const CompactDictionary& dict)
+    : impl_(new Impl{dict, LongestPrefixMatcher{}, {}}) {
+  ValidateDictionary(impl_->dict);
+  impl_->lpm = LongestPrefixMatcher::FromDictionary(impl_->dict);
+  for (size_t t = 0; t < impl_->dict.num_tokens(); ++t) {
+    const Token id = static_cast<Token>(t);
+    if (impl_->dict.token_len(id) == 1)
+      impl_->has_literal[*impl_->dict.token_ptr(id)] = true;
+  }
+}
+
+DictionaryTokenizer::~DictionaryTokenizer() = default;
+
+void DictionaryTokenizer::Tokenize(const uint8_t* bytes, size_t bytes_len,
+                                   const uint32_t* offsets, size_t num_rows,
+                                   std::vector<uint16_t>* codes,
+                                   std::vector<uint32_t>* row_offsets) const {
+  ValidateRows(bytes, bytes_len, offsets, num_rows);
+  for (size_t i = offsets[0]; i < offsets[num_rows]; ++i) {
+    if (!impl_->has_literal[bytes[i]]) {
+      throw std::invalid_argument("OnPair dictionary has no token for an input byte");
+    }
+  }
+  codes->clear();
+  row_offsets->clear();
+  codes->reserve(offsets[num_rows] - offsets[0]);
+  row_offsets->reserve(num_rows + 1);
+  EncodeStrings(bytes, offsets, num_rows, impl_->lpm, codes, row_offsets);
 }
 
 size_t DecodedLen(const Column& col) {
@@ -1623,7 +1665,7 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
                     &measured.row_offsets);
       // Measure the candidate as Compress will store it.
       if (opts.base.prune_unused_tokens)
-        measured = PruneUnusedTokens(std::move(measured));
+        measured = PruneUnusedTokens(std::move(measured), opts.base.prune_keeps_literals);
       cand.num_tokens = static_cast<uint32_t>(measured.dict.num_tokens());
       cand.code_width = CodeWidth(measured.dict.num_tokens());
       cand.num_codes = measured.codes.size();

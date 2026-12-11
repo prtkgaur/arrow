@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -65,7 +66,8 @@ struct Config {
   /// A smaller dictionary can take a narrower code, and on columns whose values each
   /// become one token it removes the bytes and merge steps training left behind. The
   /// dictionary then encodes this column only: a byte it no longer holds cannot be
-  /// tokenized, so leave this off for a dictionary that will tokenize more data.
+  /// tokenized, so leave this off for a dictionary that will tokenize more data, or
+  /// set prune_keeps_literals.
   bool prune_unused_tokens = false;
   /// Let training keep every token of 9 or more bytes. On, a group of long tokens
   /// sharing their first 8 bytes becomes a trie once it passes 128 and keeps them
@@ -79,6 +81,10 @@ struct Config {
   /// threshold_fraction allows, which bounds its time on a large chunk. The 64 MiB
   /// default is above threshold_fraction's share of any column chunk under 400 MiB.
   uint64_t max_training_bytes = uint64_t{64} << 20;
+  /// Pruning keeps every single-byte token, used or not, so the dictionary can still
+  /// tokenize any input: for a dictionary trained on part of a column that will code
+  /// the rest. Train with prune_absent_literals off, so all 256 are there to keep.
+  bool prune_keeps_literals = false;
 
   static Config Dict12() { return Config{12, 0.15, 42}; }
   static Config Dict16() { return Config{16, 0.15, 42}; }
@@ -334,6 +340,27 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
 /// The column with only the tokens its codes use, renumbered in their original order,
 /// so a dictionary of n used tokens takes CodeWidth(n)-bit codes. Lossless: decoding
 /// gives the same bytes. See Config::prune_unused_tokens for when not to.
-Column PruneUnusedTokens(Column col);
+Column PruneUnusedTokens(Column col, bool keep_literals = false);
+
+/// Tokenizes rows against a fixed dictionary and keeps its token ids, so values that
+/// arrive after a dictionary is written can be coded with it. Every byte of the input
+/// must have a single-byte token in the dictionary.
+class DictionaryTokenizer {
+ public:
+  explicit DictionaryTokenizer(const CompactDictionary& dict);
+  ~DictionaryTokenizer();
+  DictionaryTokenizer(const DictionaryTokenizer&) = delete;
+  DictionaryTokenizer& operator=(const DictionaryTokenizer&) = delete;
+
+  /// The codes of rows (bytes, offsets) into `codes`, and where each row's codes
+  /// start, num_rows + 1 entries, into `row_offsets`; both are replaced.
+  void Tokenize(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
+                size_t num_rows, std::vector<uint16_t>* codes,
+                std::vector<uint32_t>* row_offsets) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace parquet::onpair

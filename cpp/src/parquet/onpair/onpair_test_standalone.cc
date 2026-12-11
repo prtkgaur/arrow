@@ -453,6 +453,55 @@ void TrainingBudgetTest() {
                 "zero training budget");
 }
 
+// A dictionary trained on the first rows with every literal kept codes later rows,
+// including bytes the training never saw, through DictionaryTokenizer.
+void PrefixDictionaryTest() {
+  const std::vector<std::string> head = SyntheticUrls(5000);
+  std::vector<uint8_t> bytes;
+  std::vector<uint32_t> offsets{0};
+  for (const auto& r : head) {
+    bytes.insert(bytes.end(), r.begin(), r.end());
+    offsets.push_back(static_cast<uint32_t>(bytes.size()));
+  }
+  op::Config cfg = op::Config::Dict12();
+  cfg.prune_unused_tokens = true;
+  cfg.prune_keeps_literals = true;
+  const op::Column trained =
+      op::Compress(bytes.data(), bytes.size(), offsets.data(), head.size(), cfg);
+  std::vector<uint8_t> tail_bytes;
+  std::vector<uint32_t> tail_offsets{0};
+  for (int i = 0; i < 300; ++i) {
+    std::string v = "https://new.example/" + std::to_string(i);
+    v.push_back(static_cast<char>(i % 256));
+    tail_bytes.insert(tail_bytes.end(), v.begin(), v.end());
+    tail_offsets.push_back(static_cast<uint32_t>(tail_bytes.size()));
+  }
+  const op::DictionaryTokenizer tokenizer(trained.dict);
+  op::Column tail;
+  tail.dict = trained.dict;
+  tokenizer.Tokenize(tail_bytes.data(), tail_bytes.size(), tail_offsets.data(), 300,
+                     &tail.codes, &tail.row_offsets);
+  std::vector<uint8_t> out(tail_bytes.size() + op::kDecodePadding);
+  const size_t w = op::DecompressInto(tail, out.data(), out.size());
+  if (w != tail_bytes.size() || std::memcmp(out.data(), tail_bytes.data(), w) != 0) {
+    std::printf("  FAIL %-22s: later rows decode wrong\n", "prefix dictionary");
+    ++g_failures;
+  }
+  // Without the literals, a byte training never saw cannot be coded.
+  cfg.prune_keeps_literals = false;
+  cfg.prune_absent_literals = true;
+  const op::Column narrow =
+      op::Compress(bytes.data(), bytes.size(), offsets.data(), head.size(), cfg);
+  const op::DictionaryTokenizer narrow_tokenizer(narrow.dict);
+  ExpectInvalid(
+      [&] {
+        narrow_tokenizer.Tokenize(tail_bytes.data(), tail_bytes.size(),
+                                  tail_offsets.data(), 300, &tail.codes,
+                                  &tail.row_offsets);
+      },
+      "byte missing from the dictionary");
+}
+
 }  // namespace
 
 int main() {
@@ -462,6 +511,7 @@ int main() {
   TightOutputTest();
   LongTokenCapTest();
   TrainingBudgetTest();
+  PrefixDictionaryTest();
 
   for (uint8_t bits = 9; bits <= 16; ++bits) {
     // Mixed lengths incl. empty, 1-byte, boundary 8/9, 16, >16.
