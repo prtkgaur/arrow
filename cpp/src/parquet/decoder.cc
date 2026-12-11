@@ -2735,7 +2735,11 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
   int DecodeArrow(int num_values, int null_count, const uint8_t* valid_bits,
                   int64_t valid_bits_offset,
                   typename EncodingTraits<ByteArrayType>::Accumulator* out) override {
+    // The page is decoded, so the bytes these values take are known exactly, and the
+    // builder can reserve them once and append without checking its capacity.
+    const int first = next_;
     const int values = TakeValues(num_values - null_count);
+    int64_t remaining = values == 0 ? 0 : offsets_[first + values] - offsets_[first];
     int index = 0;
     auto visit = [&](auto* helper) {
       return VisitBitRuns(
@@ -2743,14 +2747,15 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
           [&](int64_t, int64_t run_length, bool is_valid) {
             if (!is_valid) return helper->AppendNulls(run_length);
             for (int64_t i = 0; i < run_length; ++i, ++index) {
-              RETURN_NOT_OK(helper->AppendValue(temp_[index].ptr,
-                                                static_cast<int32_t>(temp_[index].len)));
+              const auto len = static_cast<int32_t>(temp_[index].len);
+              RETURN_NOT_OK(helper->AppendValue(temp_[index].ptr, len, remaining));
+              remaining -= len;
             }
             return Status::OK();
           });
     };
-    PARQUET_THROW_NOT_OK(DispatchArrowBinaryHelper<ByteArrayType>(
-        out, num_values, /*estimated_data_length=*/{}, visit));
+    PARQUET_THROW_NOT_OK(
+        DispatchArrowBinaryHelper<ByteArrayType>(out, num_values, remaining, visit));
     return values;
   }
 
