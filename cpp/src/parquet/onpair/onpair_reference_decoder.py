@@ -136,8 +136,10 @@ def check_fixtures(directory):
         while (directory / f"{name}.page{k}").exists():
             got += decode_page((directory / f"{name}.page{k}").read_bytes(), tokens)
             k += 1
-        want = [bytes.fromhex(line) for line in
-                (directory / f"{name}.values").read_text().splitlines()]
+        lines = (directory / f"{name}.values").read_text().splitlines()
+        if any(not line.startswith("=") for line in lines):
+            raise Malformed(f"{name}.values: a line does not start with '='")
+        want = [bytes.fromhex(line[1:]) for line in lines]
         ok = got == want
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {len(tokens)} tokens, {k} pages, "

@@ -375,9 +375,10 @@ void TestEmptyColumns() {
 //
 // fixtures/ holds chunks this writer produced once, as files: <name>.dictionary, the
 // pages <name>.page0, <name>.page1, ..., and <name>.values with one value per line in
-// hex. The test decodes those bytes, not freshly written ones, so a change to the
-// writer cannot hide a change to the reader; onpair_reference_decoder.py, written from
-// OnPairFormat.md alone, decodes the same files. `--write-fixtures <dir>` rewrites them.
+// hex after an "=", so an empty value is still a visible line. The test decodes those
+// bytes, not freshly written ones, so a change to the writer cannot hide a change to
+// the reader; onpair_reference_decoder.py, written from OnPairFormat.md alone,
+// decodes the same files. `--write-fixtures <dir>` rewrites them.
 
 #ifndef ONPAIR_FIXTURE_DIR
 #  define ONPAIR_FIXTURE_DIR ""
@@ -469,7 +470,7 @@ void WriteFixtures(const std::string& dir) {
     }
     std::ofstream values(base + ".values");
     for (const std::string& v : Expected(fx.col, 0, fx.col.num_rows()))
-      values << Hex(v) << "\n";
+      values << "=" << Hex(v) << "\n";
   }
 }
 
@@ -509,7 +510,13 @@ void TestFixtures(const std::string& dir) {
     std::vector<std::string> want;
     {
       std::ifstream values(base + ".values");
-      for (std::string line; std::getline(values, line);) want.push_back(line);
+      for (std::string line; std::getline(values, line);) {
+        if (line.empty() || line[0] != '=') {
+          Fail(fx.name, "values file line does not start with '='");
+          break;
+        }
+        want.push_back(line.substr(1));
+      }
     }
     std::vector<std::string> got;
     std::vector<uint8_t> bytes;
