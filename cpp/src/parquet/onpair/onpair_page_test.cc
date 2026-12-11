@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -359,9 +360,160 @@ void TestEmptyColumns() {
   }
 }
 
+// --- Frozen fixtures ----------------------------------------------------------------
+//
+// fixtures/ holds chunks this writer produced once, as files: <name>.dictionary, the
+// pages <name>.page0, <name>.page1, ..., and <name>.values with one value per line in
+// hex. The test decodes those bytes, not freshly written ones, so a change to the
+// writer cannot hide a change to the reader; onpair_reference_decoder.py, written from
+// OnPairFormat.md alone, decodes the same files. `--write-fixtures <dir>` rewrites them.
+
+#ifndef ONPAIR_FIXTURE_DIR
+#  define ONPAIR_FIXTURE_DIR ""
+#endif
+
+struct Fixture {
+  std::string name;
+  op::Column col;
+  size_t rows_per_page;
+};
+
+op::Column FromRows(const std::vector<std::string>& rows) {
+  std::vector<uint8_t> bytes;
+  std::vector<uint32_t> offsets{0};
+  for (const auto& r : rows) {
+    bytes.insert(bytes.end(), r.begin(), r.end());
+    offsets.push_back(static_cast<uint32_t>(bytes.size()));
+  }
+  return op::CompressAuto(bytes.data(), bytes.size(), offsets.data(), rows.size(), {});
+}
+
+std::vector<Fixture> Fixtures() {
+  std::vector<Fixture> out;
+  op::Column documented;
+  documented.dict.offsets = {0, 1, 3, 6};
+  documented.dict.bytes = {'a', 'b', 'c', 'd', 'e', 'f'};
+  documented.dict.bytes.resize(documented.dict.bytes.size() + op::kMaxTokenSize, 0);
+  documented.dict.RecomputeMaxTokenLen();
+  documented.codes = {0, 1, 2, 0};
+  documented.row_offsets = {0, 2, 2, 4};
+  out.push_back({"documented", documented, 3});
+
+  std::vector<std::string> mixed;
+  for (int i = 0; i < 300; ++i) {
+    switch (i % 5) {
+      case 0:
+        mixed.push_back("");
+        break;
+      case 1:
+        mixed.push_back("https://example.com/item/" + std::to_string(i * 37));
+        break;
+      case 2:
+        mixed.push_back(std::string(1, static_cast<char>(i)));
+        break;
+      case 3:
+        mixed.push_back("the quick brown fox " + std::to_string(i));
+        break;
+      default:
+        mixed.push_back(std::string(40 + i % 30, static_cast<char>('a' + i % 4)));
+    }
+  }
+  out.push_back({"mixed", FromRows(mixed), 100});
+  out.push_back({"width11", Synthetic(1500, 100, 11), 40});
+  out.push_back({"empty", FromRows(std::vector<std::string>(70, "")), 64});
+  return out;
+}
+
+std::string Hex(const std::string& v) {
+  static const char* kDigits = "0123456789abcdef";
+  std::string h;
+  for (unsigned char c : v) {
+    h.push_back(kDigits[c >> 4]);
+    h.push_back(kDigits[c & 15]);
+  }
+  return h;
+}
+
+bool ReadFile(const std::string& path, std::vector<uint8_t>* out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  out->assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  return true;
+}
+
+void WriteFile(const std::string& path, const std::vector<uint8_t>& bytes) {
+  std::ofstream f(path, std::ios::binary);
+  f.write(reinterpret_cast<const char*>(bytes.data()),
+          static_cast<std::streamsize>(bytes.size()));
+}
+
+void WriteFixtures(const std::string& dir) {
+  for (const Fixture& fx : Fixtures()) {
+    const std::string base = dir + "/" + fx.name;
+    WriteFile(base + ".dictionary", op::SerializeDictionary(fx.col.dict));
+    size_t k = 0;
+    for (size_t first = 0; first < fx.col.num_rows(); first += fx.rows_per_page, ++k) {
+      const size_t n = std::min(fx.rows_per_page, fx.col.num_rows() - first);
+      WriteFile(base + ".page" + std::to_string(k), op::EncodePage(fx.col, first, n));
+    }
+    std::ofstream values(base + ".values");
+    for (const std::string& v : Expected(fx.col, 0, fx.col.num_rows()))
+      values << Hex(v) << "\n";
+  }
+}
+
+void TestFixtures(const std::string& dir) {
+  if (dir.empty()) {
+    Fail("fixtures", "ONPAIR_FIXTURE_DIR is not set");
+    return;
+  }
+  for (const Fixture& fx : Fixtures()) {
+    const std::string base = dir + "/" + fx.name;
+    std::vector<uint8_t> d;
+    if (!ReadFile(base + ".dictionary", &d)) {
+      Fail(fx.name, "fixture is missing");
+      continue;
+    }
+    const Exact dict_page(d);
+    op::StridedDictionary view;
+    view.Build(op::ParseDictionary(dict_page.data.get(), dict_page.size));
+    std::vector<std::string> want;
+    {
+      std::ifstream values(base + ".values");
+      for (std::string line; std::getline(values, line);) want.push_back(line);
+    }
+    std::vector<std::string> got;
+    std::vector<uint8_t> bytes;
+    for (size_t k = 0; ReadFile(base + ".page" + std::to_string(k), &bytes); ++k) {
+      const Exact page(bytes);
+      const op::PageView v = op::ParsePage(page.data.get(), page.size, view.num_tokens());
+      std::vector<uint8_t> out(v.decoded_bytes + op::kDecodePadding);
+      std::vector<int32_t> offsets(v.num_rows + 1);
+      op::DecodePage(view, page.data.get(), page.size, out.data(), out.size(),
+                     offsets.data());
+      for (size_t i = 0; i < v.num_rows; ++i) {
+        const std::string value(reinterpret_cast<const char*>(out.data()) + offsets[i],
+                                offsets[i + 1] - offsets[i]);
+        got.push_back(Hex(value));
+        std::vector<uint8_t> one(value.size() * op::kMaxTokenSize + op::kDecodePadding);
+        const size_t len = op::DecodeRow(view, v, i, one.data(), one.size());
+        if (std::string(reinterpret_cast<const char*>(one.data()), len) != value)
+          Fail(fx.name, "row " + std::to_string(i) + " of page " + std::to_string(k) +
+                            " read alone differs from its page");
+      }
+    }
+    if (got != want) Fail(fx.name, "fixture pages do not decode to its values");
+  }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 3 && std::string(argv[1]) == "--write-fixtures") {
+    WriteFixtures(argv[2]);
+    return 0;
+  }
+  TestFixtures(ONPAIR_FIXTURE_DIR);
   TestWidthsAndShapes();
   TestTrainedColumns();
   TestGolden();

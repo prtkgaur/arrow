@@ -499,7 +499,20 @@ if(ARROW_BUILD_TESTS)
     add_test(NAME ${_onpair_target} COMMAND ${_onpair_target})
     set_tests_properties(${_onpair_target} PROPERTIES LABELS parquet-tests)
   endforeach()
+  target_compile_definitions(
+    parquet-onpair-page-test
+    PRIVATE ONPAIR_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/onpair/fixtures")
   add_dependencies(parquet-tests ${PARQUET_ONPAIR_TEST_TARGETS})
+
+  # A second reader, written from the format document alone, decodes the same fixtures.
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME parquet-onpair-reference-decoder
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/onpair/onpair_reference_decoder.py
+                     ${CMAKE_CURRENT_SOURCE_DIR}/onpair/fixtures)
+    set_tests_properties(parquet-onpair-reference-decoder PROPERTIES LABELS parquet-tests)
+  endif()
 endif()
 
 if(ARROW_BUILD_BENCHMARKS AND TARGET LZ4::lz4 AND ARROW_ZSTD_LIBZSTD)
