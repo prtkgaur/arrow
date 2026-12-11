@@ -327,6 +327,17 @@ void TestMalformed() {
       op::DecodeRow(view, bad.data.get(), bad.size, 2, out.data(), out.size());
     });
   }
+  {
+    // A row read must not return another row's bytes from a page whose index
+    // disagrees with its counts, nor read through a page nobody checked.
+    const Exact bad(with(g, 7, 0x01));
+    ExpectThrow("row read with a wrong index entry", [&] {
+      op::DecodeRow(view, bad.data.get(), bad.size, 0, out.data(), out.size());
+    });
+    const op::PageView unchecked = op::ParsePage(p.data.get(), p.size, view.num_tokens());
+    ExpectThrow("row read of an unchecked page",
+                [&] { op::DecodeRow(view, unchecked, 0, out.data(), out.size()); });
+  }
   ExpectThrow("page with codes for an empty dictionary",
               [&] { op::ParsePage(p.data.get(), p.size, 0); });
 }
@@ -504,7 +515,8 @@ void TestFixtures(const std::string& dir) {
     std::vector<uint8_t> bytes;
     for (size_t k = 0; ReadFile(base + ".page" + std::to_string(k), &bytes); ++k) {
       const Exact page(bytes);
-      const op::PageView v = op::ParsePage(page.data.get(), page.size, view.num_tokens());
+      op::PageView v = op::ParsePage(page.data.get(), page.size, view.num_tokens());
+      op::CheckRowLocator(&v);
       std::vector<uint8_t> out(v.decoded_bytes + op::kDecodePadding);
       std::vector<int32_t> offsets(v.num_rows + 1);
       op::DecodePage(view, page.data.get(), page.size, out.data(), out.size(),

@@ -580,6 +580,7 @@ class OnPairCodec : public PagedCodec {
     views_.clear();
     for (const auto& p : pages_data_) {
       views_.push_back(op::ParsePage(p.data(), p.size(), view_.num_tokens()));
+      op::CheckRowLocator(&views_.back());
     }
   }
 

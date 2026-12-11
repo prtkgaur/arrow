@@ -81,6 +81,8 @@ struct PageView {
   /// Codes the decoder reads in place; the few after them, whose four-byte read
   /// window would pass the end of the page, it decodes from a short copy.
   uint64_t direct_codes = 0;
+  /// Set by CheckRowLocator once the counts and the row index agree.
+  bool row_locator_checked = false;
 };
 
 /// Parse a data page body and check its header and section sizes against each other
@@ -98,19 +100,23 @@ PageView ParsePage(const uint8_t* page, size_t page_size, size_t num_tokens);
 size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
                   uint8_t* out, size_t out_capacity, int32_t* offsets);
 
-/// Decode one row of a page without the rows before it, through the row index.
-/// Checks only what the row touches: its index entry, at most 63 code counts and its
-/// own codes. A page whose index disagrees with its counts can therefore return the
-/// bytes of another row, but never reads or writes outside the buffers.
-/// `out_capacity` must hold the row's codes at kMaxTokenSize bytes each plus
-/// kDecodePadding. Returns the row's byte length.
-size_t DecodeRow(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
-                 size_t row, uint8_t* out, size_t out_capacity);
+/// Check that a parsed page's code counts add up to its code count and that every
+/// row index entry matches them, one pass over the counts, and mark the page checked.
+/// A reader of single rows does this once per page, then reads any row through
+/// DecodeRow without walking the page again.
+void CheckRowLocator(PageView* v);
 
-/// The same against a page parsed once by the caller, for a reader that reads several
-/// rows of one page. `v` must come from ParsePage with this dictionary's token count.
+/// Decode one row of a page checked by CheckRowLocator, without the rows before it:
+/// one index entry, at most 63 code counts and the row's own codes, which are checked
+/// against the dictionary as they are decoded. `out_capacity` must hold the row's codes
+/// at kMaxTokenSize bytes each plus kDecodePadding. Returns the row's byte length.
 size_t DecodeRow(const StridedDictionary& dict, const PageView& v, size_t row,
                  uint8_t* out, size_t out_capacity);
+
+/// The same from the page's bytes: parses and checks the page on every call, so use
+/// the PageView form for more than one row of a page.
+size_t DecodeRow(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
+                 size_t row, uint8_t* out, size_t out_capacity);
 
 /// The bytes of the per-row code counts and the row index for rows with these code
 /// counts, as EncodePage stores them.

@@ -453,14 +453,32 @@ size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t pag
   return w;
 }
 
+void CheckRowLocator(PageView* v) {
+  BitReader counts(v->counts, v->counts_size, v->count_bits);
+  uint64_t code = 0;
+  for (uint64_t r = 0; r < v->num_rows; ++r) {
+    if (r % kRowIndexStride == 0 &&
+        ReadValue(v->index, v->index_size, r / kRowIndexStride, v->index_bits) != code) {
+      Bad("page row index does not match its code counts");
+    }
+    const uint32_t count = counts.Next();
+    if (count > v->num_codes - code) Bad("page code counts exceed its code count");
+    code += count;
+  }
+  if (code != v->num_codes) Bad("page code counts do not add up to its code count");
+  v->row_locator_checked = true;
+}
+
 size_t DecodeRow(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
                  size_t row, uint8_t* out, size_t out_capacity) {
-  return DecodeRow(dict, ParsePage(page, page_size, dict.num_tokens()), row, out,
-                   out_capacity);
+  PageView v = ParsePage(page, page_size, dict.num_tokens());
+  CheckRowLocator(&v);
+  return DecodeRow(dict, v, row, out, out_capacity);
 }
 
 size_t DecodeRow(const StridedDictionary& dict, const PageView& v, size_t row,
                  uint8_t* out, size_t out_capacity) {
+  if (!v.row_locator_checked) Bad("page row locator was not checked");
   if (v.code_bits != CodeWidth(dict.num_tokens()))
     Bad("dictionary does not match the page");
   if (row >= v.num_rows) Bad("page row is out of range");

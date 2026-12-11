@@ -88,10 +88,10 @@ values.
 - a code is n or more;
 - the token lengths of the page's codes do not sum to d.
 
-A reader of a single value checks only the fields that value uses: the header and section
-sizes, its row index entry, the counts it adds, and that its codes lie within the page and
-the dictionary. Such a reader may return another value's bytes from a page whose row index
-disagrees with its counts, but it must not read outside the page or write past its output.
+A reader of single values must, once per page and before its first value, check the header
+and section sizes, that the code counts sum to m and that every row index entry matches
+them. It may then read any value from its index entry and at most 63 counts, checking that
+value's codes against the dictionary as it decodes them.
 
 A dictionary page must be rejected if its version is not 1, n exceeds 65,536, or its
 size differs from the version, the varint, ⌈n / 2⌉ bytes of lengths and the token bytes.
