@@ -22,10 +22,12 @@
 // trains with the library's defaults, as a writer would.
 //
 // Each corpus file on the command line becomes one required string column in one row
-// group, with the writer's default 1 MiB pages and no RLE_DICTIONARY, and registers
+// group, with the writer's default 1 MiB pages, and registers, for every encoding
+// below and for DICT and DICT+zstd, RLE_DICTIONARY falling back to PLAIN past the
+// writer's 1 MiB dictionary page as by default,
 //
-//   Write/<corpus>/<encoding>   bytes_per_second of raw values; counters ratio and
-//                               file_bytes
+//   Write/<corpus>/<encoding>   bytes_per_second of raw values; counters ratio,
+//                               file_bytes and, for ONPAIR, onpair_tokens
 //   Read/<corpus>/<encoding>    bytes_per_second of raw values decoded into Arrow
 //
 // Usage: onpair_parquet_benchmark [--onpair-hold-bytes=N] <corpus>...
@@ -47,6 +49,9 @@
 #include "arrow/table.h"
 #include "parquet/arrow/reader.h"
 #include "parquet/arrow/writer.h"
+#include "parquet/column_page.h"
+#include "parquet/column_reader.h"
+#include "parquet/file_reader.h"
 #include "parquet/onpair/bench_common.h"
 #include "parquet/onpair_encoding_internal.h"
 #include "parquet/properties.h"
@@ -57,9 +62,14 @@ struct Setting {
   const char* name;
   parquet::Encoding::type encoding;
   parquet::Compression::type codec;
+  // RLE_DICTIONARY first, falling back to `encoding` once the dictionary page passes
+  // the writer's 1 MiB default, as Parquet's writer does by default.
+  bool dictionary = false;
 };
 
 const Setting kSettings[] = {
+    {"DICT", parquet::Encoding::PLAIN, parquet::Compression::UNCOMPRESSED, true},
+    {"DICT+zstd", parquet::Encoding::PLAIN, parquet::Compression::ZSTD, true},
     {"PLAIN", parquet::Encoding::PLAIN, parquet::Compression::UNCOMPRESSED},
     {"PLAIN+zstd", parquet::Encoding::PLAIN, parquet::Compression::ZSTD},
     {"PLAIN+lz4", parquet::Encoding::PLAIN, parquet::Compression::LZ4},
@@ -87,9 +97,13 @@ Column Load(const std::string& path) {
 }
 
 std::shared_ptr<arrow::Buffer> Write(const Column& col, const Setting& s) {
-  auto props = parquet::WriterProperties::Builder()
-                   .disable_dictionary()
-                   ->encoding(s.encoding)
+  parquet::WriterProperties::Builder builder;
+  if (s.dictionary) {
+    builder.enable_dictionary();
+  } else {
+    builder.disable_dictionary();
+  }
+  auto props = builder.encoding(s.encoding)
                    ->compression(s.codec)
                    ->max_row_group_length(col.table->num_rows())
                    ->build();
@@ -98,6 +112,18 @@ std::shared_ptr<arrow::Buffer> Write(const Column& col, const Setting& s) {
       *col.table, arrow::default_memory_pool(), sink, col.table->num_rows(), props));
   PARQUET_ASSIGN_OR_THROW(auto file, sink->Finish());
   return file;
+}
+
+// Tokens in the ONPAIR dictionary page of the file's first column chunk, 0 if it has
+// none.
+int64_t OnPairTokens(const std::shared_ptr<arrow::Buffer>& file) {
+  auto reader =
+      parquet::ParquetFileReader::Open(std::make_shared<arrow::io::BufferReader>(file));
+  auto pages = reader->RowGroup(0)->GetColumnPageReader(0);
+  std::shared_ptr<parquet::Page> page = pages->NextPage();
+  if (page == nullptr || page->type() != parquet::PageType::DICTIONARY_PAGE) return 0;
+  const auto& dict = static_cast<const parquet::DictionaryPage&>(*page);
+  return dict.encoding() == parquet::Encoding::ONPAIR ? dict.num_values() : 0;
 }
 
 std::shared_ptr<arrow::Table> Read(const std::shared_ptr<arrow::Buffer>& file) {
@@ -123,13 +149,15 @@ void Register(std::shared_ptr<Column> col) {
     const double ratio =
         static_cast<double>(col->raw_bytes) / static_cast<double>((*file)->size());
     const double file_bytes = static_cast<double>((*file)->size());
+    const double tokens = static_cast<double>(OnPairTokens(*file));
     benchmark::RegisterBenchmark(
         ("Write/" + col->name + "/" + s.name).c_str(),
-        [col, s, ratio, file_bytes](benchmark::State& state) {
+        [col, s, ratio, file_bytes, tokens](benchmark::State& state) {
           for (auto _ : state) benchmark::DoNotOptimize(Write(*col, s));
           state.SetBytesProcessed(state.iterations() * col->raw_bytes);
           state.counters["ratio"] = ratio;
           state.counters["file_bytes"] = file_bytes;
+          if (tokens > 0) state.counters["onpair_tokens"] = tokens;
         });
     benchmark::RegisterBenchmark(
         ("Read/" + col->name + "/" + s.name).c_str(),
