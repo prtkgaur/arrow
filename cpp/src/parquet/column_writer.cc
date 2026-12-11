@@ -57,6 +57,7 @@
 #include "parquet/encryption/internal_file_encryptor.h"
 #include "parquet/level_conversion.h"
 #include "parquet/metadata.h"
+#include "parquet/onpair_encoding_internal.h"
 #include "parquet/page_index.h"
 #include "parquet/platform.h"
 #include "parquet/properties.h"
@@ -827,6 +828,27 @@ class ColumnWriterImpl {
     total_bytes_written_ += pager_->WriteDataPage(page);
   }
 
+  // ONPAIR trains one dictionary on all of a chunk's values, so its data pages are
+  // encoded only when the chunk closes (see onpair_encoding_internal.h). Until then a
+  // page is held as its encoded levels, its counts and its statistics.
+  struct HeldPage {
+    std::shared_ptr<Buffer> levels;  // repetition then definition levels, as encoded
+    int64_t definition_levels_size;
+    int64_t repetition_levels_size;
+    int32_t num_values;
+    int32_t num_nulls;
+    int32_t num_rows;
+    int64_t first_row_index;
+    EncodedStatistics stats;
+    SizeStatistics size_stats;
+  };
+  void HoldPage(int64_t definition_levels_rle_size, int64_t repetition_levels_rle_size);
+  void WriteHeldPage(const HeldPage& held, const std::shared_ptr<Buffer>& values,
+                     Encoding::type encoding);
+
+  // Trains the OnPair dictionary and writes it, then the held pages.
+  virtual void WriteOnPairChunk() = 0;
+
   // Write multiple definition levels
   void WriteDefinitionLevels(int64_t num_levels, const int16_t* levels) {
     DCHECK(!closed_);
@@ -912,6 +934,10 @@ class ColumnWriterImpl {
 
   std::vector<std::unique_ptr<DataPage>> data_pages_;
 
+  std::vector<HeldPage> held_pages_;
+  // Whether an ONPAIR dictionary page was written, which the chunk metadata lists.
+  bool onpair_dictionary_ = false;
+
   std::optional<internal::ContentDefinedChunker> content_defined_chunker_;
 
  private:
@@ -986,7 +1012,9 @@ void ColumnWriterImpl::AddDataPage() {
   int64_t uncompressed_size =
       definition_levels_rle_size + repetition_levels_rle_size + values->size();
 
-  if (is_v1_data_page) {
+  if (encoding_ == Encoding::ONPAIR) {
+    HoldPage(definition_levels_rle_size, repetition_levels_rle_size);
+  } else if (is_v1_data_page) {
     BuildDataPageV1(definition_levels_rle_size, repetition_levels_rle_size,
                     uncompressed_size, values);
   } else {
@@ -1000,6 +1028,73 @@ void ColumnWriterImpl::AddDataPage() {
   num_buffered_encoded_values_ = 0;
   num_buffered_rows_ = 0;
   num_buffered_nulls_ = 0;
+}
+
+void ColumnWriterImpl::HoldPage(int64_t definition_levels_rle_size,
+                                int64_t repetition_levels_rle_size) {
+  HeldPage held;
+  std::shared_ptr<ResizableBuffer> levels =
+      AllocateBuffer(allocator_, definition_levels_rle_size + repetition_levels_rle_size);
+  uint8_t* out = levels->mutable_data();
+  memcpy(out, repetition_levels_rle_->data(),
+         static_cast<size_t>(repetition_levels_rle_size));
+  memcpy(out + repetition_levels_rle_size, definition_levels_rle_->data(),
+         static_cast<size_t>(definition_levels_rle_size));
+  held.levels = std::move(levels);
+  held.definition_levels_size = definition_levels_rle_size;
+  held.repetition_levels_size = repetition_levels_rle_size;
+  auto [page_stats, page_size_stats] = GetPageStatistics();
+  page_stats.ApplyStatSizeLimits(properties_->max_statistics_size(descr_->path()));
+  page_stats.set_is_signed(SortOrder::SIGNED == descr_->sort_order());
+  ResetPageStatistics();
+  held.stats = std::move(page_stats);
+  held.size_stats = std::move(page_size_stats);
+  held.num_values = static_cast<int32_t>(num_buffered_values_);
+  held.num_nulls = static_cast<int32_t>(num_buffered_nulls_);
+  held.num_rows = static_cast<int32_t>(num_buffered_rows_);
+  held.first_row_index = rows_written_ - num_buffered_rows_;
+  total_compressed_bytes_ += held.levels->size() + sizeof(format::PageHeader);
+  held_pages_.push_back(std::move(held));
+}
+
+void ColumnWriterImpl::WriteHeldPage(const HeldPage& held,
+                                     const std::shared_ptr<Buffer>& values,
+                                     Encoding::type encoding) {
+  const int64_t levels_size = held.levels->size();
+  const int64_t uncompressed_size = levels_size + values->size();
+  if (properties_->data_page_version() == ParquetDataPageVersion::V1) {
+    PARQUET_THROW_NOT_OK(uncompressed_data_->Resize(uncompressed_size, false));
+    uint8_t* out = uncompressed_data_->mutable_data();
+    memcpy(out, held.levels->data(), static_cast<size_t>(levels_size));
+    memcpy(out + levels_size, values->data(), static_cast<size_t>(values->size()));
+    std::shared_ptr<Buffer> data = uncompressed_data_;
+    if (pager_->has_compressor()) {
+      pager_->Compress(*uncompressed_data_, compressor_temp_buffer_.get());
+      data = compressor_temp_buffer_;
+    }
+    DataPageV1 page(data, held.num_values, encoding, Encoding::RLE, Encoding::RLE,
+                    uncompressed_size, held.stats, held.first_row_index, held.size_stats);
+    WriteDataPage(page);
+    return;
+  }
+  // V2 pages keep their levels uncompressed and compress the values when that helps.
+  bool compressed = false;
+  if (pager_->has_compressor() && values->size() > 0) {
+    pager_->Compress(*values, compressor_temp_buffer_.get());
+    compressed = compressor_temp_buffer_->size() < values->size();
+  }
+  const std::shared_ptr<Buffer> stored =
+      compressed ? std::static_pointer_cast<Buffer>(compressor_temp_buffer_) : values;
+  std::shared_ptr<ResizableBuffer> combined =
+      AllocateBuffer(allocator_, levels_size + stored->size());
+  memcpy(combined->mutable_data(), held.levels->data(), static_cast<size_t>(levels_size));
+  memcpy(combined->mutable_data() + levels_size, stored->data(),
+         static_cast<size_t>(stored->size()));
+  DataPageV2 page(combined, held.num_values, held.num_nulls, held.num_rows, encoding,
+                  static_cast<int32_t>(held.definition_levels_size),
+                  static_cast<int32_t>(held.repetition_levels_size), uncompressed_size,
+                  compressed, held.stats, held.first_row_index, held.size_stats);
+  WriteDataPage(page);
 }
 
 void ColumnWriterImpl::BuildDataPageV1(int64_t definition_levels_rle_size,
@@ -1111,6 +1206,10 @@ void ColumnWriterImpl::BuildDataPageV2(int64_t definition_levels_rle_size,
 int64_t ColumnWriterImpl::Close() {
   if (!closed_) {
     closed_ = true;
+    if (encoding_ == Encoding::ONPAIR) {
+      if (num_buffered_values_ > 0) AddDataPage();
+      WriteOnPairChunk();
+    }
     if (has_dictionary_ && !fallback_) {
       WriteDictionaryPage();
     }
@@ -1139,7 +1238,7 @@ int64_t ColumnWriterImpl::Close() {
     }
 
     metadata_->SetKeyValueMetadata(key_value_metadata_);
-    pager_->Close(has_dictionary_, fallback_);
+    pager_->Close(has_dictionary_ || onpair_dictionary_, fallback_);
   }
 
   return total_bytes_written_;
@@ -1549,6 +1648,24 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
                               int64_t num_levels, const ::arrow::Array& values,
                               ArrowWriteContext* ctx, bool maybe_parent_nulls) {
     return Status::NotImplemented("Timestamps writing is only implemented for Int64Type");
+  }
+
+  void WriteOnPairChunk() override {
+    auto* chunk = dynamic_cast<OnPairChunkEncoder*>(current_encoder_.get());
+    if (chunk == nullptr) throw ParquetException("ONPAIR column has no OnPair encoder");
+    const std::shared_ptr<Buffer> dictionary = chunk->FinishChunk();
+    Encoding::type values_encoding = Encoding::PLAIN;
+    if (dictionary != nullptr) {
+      DictionaryPage page(dictionary, chunk->num_dictionary_tokens(), Encoding::ONPAIR);
+      total_bytes_written_ += pager_->WriteDictionaryPage(page);
+      onpair_dictionary_ = true;
+      values_encoding = Encoding::ONPAIR;
+    }
+    for (size_t k = 0; k < held_pages_.size(); ++k) {
+      WriteHeldPage(held_pages_[k], chunk->PageValues(static_cast<int64_t>(k)),
+                    values_encoding);
+    }
+    held_pages_.clear();
   }
 
   void WriteDictionaryPage() override {
@@ -2702,9 +2819,11 @@ std::shared_ptr<ColumnWriter> ColumnWriter::Make(ColumnChunkMetaDataBuilder* met
                                                  const WriterProperties* properties,
                                                  BloomFilter* bloom_filter) {
   const ColumnDescriptor* descr = metadata->descr();
-  const bool use_dictionary = properties->dictionary_enabled(descr->path()) &&
-                              descr->physical_type() != Type::BOOLEAN;
   Encoding::type encoding = properties->encoding(descr->path());
+  // An ONPAIR column stores its own dictionary page and never RLE_DICTIONARY indices.
+  const bool use_dictionary = properties->dictionary_enabled(descr->path()) &&
+                              descr->physical_type() != Type::BOOLEAN &&
+                              encoding != Encoding::ONPAIR;
   if (encoding == Encoding::UNKNOWN) {
     encoding = (descr->physical_type() == Type::BOOLEAN &&
                 properties->version() != ParquetVersion::PARQUET_1_0 &&

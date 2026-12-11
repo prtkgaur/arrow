@@ -269,6 +269,8 @@ std::string EncodingToString(Encoding::type t) {
       return "BYTE_STREAM_SPLIT";
     case Encoding::FSST:
       return "FSST";
+    case Encoding::ONPAIR:
+      return "ONPAIR";
     default:
       return "UNKNOWN";
   }

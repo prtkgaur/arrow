@@ -34,8 +34,10 @@
 #include <vector>
 
 #include "arrow/array.h"
+#include "arrow/buffer_builder.h"
 #include "arrow/stl_allocator.h"
 #include "arrow/type_traits.h"
+#include "arrow/util/bit_run_reader.h"
 #include "arrow/util/bit_stream_utils_internal.h"
 #include "arrow/util/bit_util.h"
 #include "arrow/util/bitmap_ops.h"
@@ -51,6 +53,9 @@
 
 #include "fsst.h"  // NOLINT(build/include_subdir)
 #include "parquet/exception.h"
+#include "parquet/onpair/onpair.h"
+#include "parquet/onpair/onpair_page.h"
+#include "parquet/onpair_encoding_internal.h"
 #include "parquet/platform.h"
 #include "parquet/schema.h"
 #include "parquet/types.h"
@@ -1950,6 +1955,163 @@ class FsstEncoder : public EncoderImpl, virtual public TypedEncoder<ByteArrayTyp
   int64_t pending_unencoded_bytes_ = 0;
 };
 
+// ----------------------------------------------------------------------
+// ONPAIR encoder
+//
+// Keeps a copy of every value of the column chunk, since the dictionary is trained on
+// all of them, and records where each page ends: FlushValues returns no bytes, and
+// the column writer asks for each page's values through OnPairChunkEncoder once the
+// chunk closes. The copy counts against the writer's memory pool.
+
+class OnPairEncoder : public EncoderImpl,
+                      virtual public TypedEncoder<ByteArrayType>,
+                      public OnPairChunkEncoder {
+ public:
+  explicit OnPairEncoder(const ColumnDescriptor* descr, MemoryPool* pool)
+      : EncoderImpl(descr, Encoding::ONPAIR, pool), bytes_(pool), offsets_(pool) {
+    PARQUET_THROW_NOT_OK(offsets_.Append(0));
+  }
+
+  // The page's PLAIN bytes: the writer cuts OnPair pages where it would cut PLAIN
+  // ones.
+  int64_t EstimatedDataEncodedSize() override {
+    return page_bytes_ + static_cast<int64_t>(sizeof(uint32_t)) * page_values_;
+  }
+
+  std::shared_ptr<Buffer> FlushValues() override {
+    page_ends_.push_back(num_values());
+    page_bytes_ = 0;
+    page_values_ = 0;
+    PARQUET_ASSIGN_OR_THROW(auto empty, AllocateBuffer(0, pool_));
+    return empty;
+  }
+
+  using TypedEncoder<ByteArrayType>::Put;
+
+  void Put(const ByteArray* src, int num_values) override {
+    for (int i = 0; i < num_values; ++i) Append(src[i].ptr, src[i].len);
+  }
+
+  void Put(const ::arrow::Array& values) override {
+    AssertVarLengthBinary(values);
+    if (::arrow::is_binary_view_like(values.type_id())) {
+      PutArray<::arrow::BinaryViewType>(values);
+    } else if (::arrow::is_large_binary_like(values.type_id())) {
+      PutArray<::arrow::LargeBinaryType>(values);
+    } else {
+      PutArray<::arrow::BinaryType>(values);
+    }
+  }
+
+  void PutSpaced(const ByteArray* src, int num_values, const uint8_t* valid_bits,
+                 int64_t valid_bits_offset) override {
+    if (valid_bits == NULLPTR) return Put(src, num_values);
+    ::arrow::internal::VisitSetBitRunsVoid(
+        valid_bits, valid_bits_offset, num_values, [&](int64_t position, int64_t length) {
+          for (int64_t i = position; i < position + length; ++i) {
+            Append(src[i].ptr, src[i].len);
+          }
+        });
+  }
+
+  std::shared_ptr<Buffer> FinishChunk() override {
+    const size_t n = static_cast<size_t>(num_values());
+    col_ = onpair::CompressAuto(bytes_.data(), static_cast<size_t>(bytes_.length()),
+                                offsets_.data(), n, onpair::BudgetSearchOptions{});
+    uint64_t onpair_bytes = onpair::SerializedDictionaryBytes(col_.dict);
+    int64_t first = 0;
+    for (int64_t end : page_ends_) {
+      onpair_bytes += onpair::EncodedPageBytes(col_, static_cast<size_t>(first),
+                                               static_cast<size_t>(end - first));
+      first = end;
+    }
+    // PLAIN stores each value behind a 4-byte length.
+    const uint64_t plain_bytes = static_cast<uint64_t>(bytes_.length()) + 4 * n;
+    if (onpair_bytes >= plain_bytes) {
+      plain_ = true;
+      col_ = onpair::Column{};
+      return nullptr;
+    }
+    return CopyToBuffer(onpair::SerializeDictionary(col_.dict));
+  }
+
+  int32_t num_dictionary_tokens() const override {
+    return static_cast<int32_t>(col_.dict.num_tokens());
+  }
+
+  std::shared_ptr<Buffer> PageValues(int64_t k) override {
+    if (k < 0 || k >= static_cast<int64_t>(page_ends_.size())) {
+      throw ParquetException("OnPair page ", k, " was never written");
+    }
+    const int64_t first = k == 0 ? 0 : page_ends_[k - 1];
+    const int64_t count = page_ends_[k] - first;
+    if (!plain_) {
+      return CopyToBuffer(onpair::EncodePage(col_, static_cast<size_t>(first),
+                                             static_cast<size_t>(count)));
+    }
+    const uint32_t* offsets = offsets_.data();
+    const int64_t size =
+        static_cast<int64_t>(offsets[first + count] - offsets[first]) + 4 * count;
+    PARQUET_ASSIGN_OR_THROW(auto out, AllocateBuffer(size, pool_));
+    uint8_t* w = out->mutable_data();
+    for (int64_t i = first; i < first + count; ++i) {
+      const uint32_t len = offsets[i + 1] - offsets[i];
+      ::arrow::util::SafeStore(w, ::arrow::bit_util::ToLittleEndian(len));
+      if (len != 0) std::memcpy(w + 4, bytes_.data() + offsets[i], len);
+      w += 4 + len;
+    }
+    return out;
+  }
+
+ private:
+  int64_t num_values() const { return offsets_.length() - 1; }
+
+  // The non-null values of an array of type ArrowType, which Put has checked is one
+  // of the binary types.
+  template <typename ArrowType>
+  void PutArray(const ::arrow::Array& values) {
+    PARQUET_THROW_NOT_OK(::arrow::VisitArraySpanInline<ArrowType>(
+        *values.data(),
+        [&](std::string_view view) {
+          if (ARROW_PREDICT_FALSE(view.size() > kMaxByteArraySize)) {
+            return Status::Invalid("Parquet cannot store strings with size 2GB or more");
+          }
+          Append(reinterpret_cast<const uint8_t*>(view.data()),
+                 static_cast<uint32_t>(view.size()));
+          return Status::OK();
+        },
+        []() { return Status::OK(); }));
+  }
+
+  void Append(const uint8_t* ptr, uint32_t len) {
+    // The codec addresses a chunk's values with 32-bit offsets.
+    if (ARROW_PREDICT_FALSE(static_cast<uint64_t>(bytes_.length()) + len >
+                            std::numeric_limits<uint32_t>::max())) {
+      throw ParquetException("OnPair column chunk exceeds 4 GiB of values");
+    }
+    if (len != 0) PARQUET_THROW_NOT_OK(bytes_.Append(ptr, len));
+    PARQUET_THROW_NOT_OK(offsets_.Append(static_cast<uint32_t>(bytes_.length())));
+    unencoded_byte_array_data_bytes_ += len;
+    page_bytes_ += len;
+    ++page_values_;
+  }
+
+  std::shared_ptr<Buffer> CopyToBuffer(const std::vector<uint8_t>& bytes) {
+    PARQUET_ASSIGN_OR_THROW(auto out,
+                            AllocateBuffer(static_cast<int64_t>(bytes.size()), pool_));
+    if (!bytes.empty()) std::memcpy(out->mutable_data(), bytes.data(), bytes.size());
+    return out;
+  }
+
+  ::arrow::BufferBuilder bytes_;
+  ::arrow::TypedBufferBuilder<uint32_t> offsets_;
+  std::vector<int64_t> page_ends_;
+  int64_t page_bytes_ = 0;
+  int64_t page_values_ = 0;
+  onpair::Column col_;
+  bool plain_ = false;
+};
+
 }  // namespace
 
 // ----------------------------------------------------------------------
@@ -2040,6 +2202,13 @@ std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encodin
         return std::make_unique<FsstEncoder>(descr, pool);
       default:
         throw ParquetException("FSST encoding only supports BYTE_ARRAY");
+    }
+  } else if (encoding == Encoding::ONPAIR) {
+    switch (type_num) {
+      case Type::BYTE_ARRAY:
+        return std::make_unique<OnPairEncoder>(descr, pool);
+      default:
+        throw ParquetException("ONPAIR encoding only supports BYTE_ARRAY");
     }
   } else if (encoding == Encoding::RLE) {
     switch (type_num) {

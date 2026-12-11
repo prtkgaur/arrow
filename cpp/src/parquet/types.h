@@ -540,8 +540,9 @@ struct Encoding {
     RLE_DICTIONARY = 8,
     BYTE_STREAM_SPLIT = 9,
     FSST = 10,
+    ONPAIR = 11,
     // Should always be last element (except UNKNOWN)
-    UNDEFINED = 11,
+    UNDEFINED = 12,
     UNKNOWN = 999
   };
 };

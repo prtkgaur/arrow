@@ -53,6 +53,7 @@
 #include "parquet/exception.h"
 #include "parquet/level_comparison.h"
 #include "parquet/level_conversion.h"
+#include "parquet/onpair_encoding_internal.h"
 #include "parquet/properties.h"
 #include "parquet/statistics.h"
 #include "parquet/thrift_internal.h"  // IWYU pragma: keep
@@ -827,6 +828,10 @@ class ColumnReaderImplBase {
   }
 
   void ConfigureDictionary(const DictionaryPage* page) {
+    if (page->encoding() == Encoding::ONPAIR) {
+      ConfigureOnPairDictionary(page);
+      return;
+    }
     int encoding = static_cast<int>(page->encoding());
     if (page->encoding() == Encoding::PLAIN_DICTIONARY ||
         page->encoding() == Encoding::PLAIN) {
@@ -943,6 +948,20 @@ class ColumnReaderImplBase {
 
   // Get a decoder object for this page or create a new decoder if this is the
   // first page with this encoding.
+  // An ONPAIR dictionary page holds the chunk's tokens; the data pages that follow
+  // decode through the decoder it builds.
+  void ConfigureOnPairDictionary(const DictionaryPage* page) {
+    if constexpr (std::is_same_v<DType, ByteArrayType>) {
+      const int key = static_cast<int>(Encoding::ONPAIR);
+      if (decoders_.find(key) != decoders_.end()) {
+        throw ParquetException("Column cannot have more than one dictionary.");
+      }
+      decoders_[key] = MakeOnPairDecoder(descr_, page->data(), page->size(), pool_);
+    } else {
+      throw ParquetException("ONPAIR encoding only supports BYTE_ARRAY");
+    }
+  }
+
   void InitializeDataDecoder(const DataPage& page, int64_t levels_byte_size) {
     const uint8_t* buffer = page.data() + levels_byte_size;
     const int64_t data_size = page.size() - levels_byte_size;
@@ -979,6 +998,9 @@ class ColumnReaderImplBase {
 
         case Encoding::RLE_DICTIONARY:
           throw ParquetException("Dictionary page must be before data page.");
+
+        case Encoding::ONPAIR:
+          throw ParquetException("ONPAIR data page without its dictionary page.");
 
         default:
           throw ParquetException("Unknown encoding type.");

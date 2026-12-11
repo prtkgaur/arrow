@@ -69,7 +69,8 @@ namespace parquet::test {
 // Validate that `func` succeeds on supported (Type, Encoding) combinations, and
 // raises on unsupported ones.
 void TestSupportedEncodingsConsistentWith(
-    std::function<void(Type::type, Encoding::type, const ColumnDescriptor&)> func) {
+    std::function<void(Type::type, Encoding::type, const ColumnDescriptor&)> func,
+    Encoding::type always_throws = Encoding::UNDEFINED) {
   // Try all possible types and encodings
   for (int int_type = 0; int_type < static_cast<int>(Type::UNDEFINED); ++int_type) {
     const auto type = static_cast<Type::type>(int_type);
@@ -84,8 +85,9 @@ void TestSupportedEncodingsConsistentWith(
          ++int_encoding) {
       const auto encoding = static_cast<Encoding::type>(int_encoding);
       ARROW_SCOPED_TRACE("Encoding = ", EncodingToString(encoding));
-      if (std::find(supported_encodings.begin(), supported_encodings.end(), encoding) !=
-          supported_encodings.end()) {
+      if (encoding != always_throws &&
+          std::find(supported_encodings.begin(), supported_encodings.end(), encoding) !=
+              supported_encodings.end()) {
         ASSERT_NO_THROW(func(type, encoding, descr));
       } else {
         ASSERT_THROW(func(type, encoding, descr), ParquetException);
@@ -99,7 +101,8 @@ TEST(SupportedEncodings, TestMakeDecoder) {
                          const ColumnDescriptor& descr) {
     ARROW_UNUSED(MakeDecoder(type, encoding, &descr));
   };
-  TestSupportedEncodingsConsistentWith(make_decoder);
+  // An ONPAIR decoder is built from the column chunk's dictionary page, not here.
+  TestSupportedEncodingsConsistentWith(make_decoder, Encoding::ONPAIR);
 }
 
 TEST(SupportedEncodings, TestMakeEncoder) {

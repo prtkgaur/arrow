@@ -644,6 +644,13 @@ enum Encoding {
       well with dictionary encoding by compressing dictionary values.
    */
   FSST = 10;
+
+  /** OnPair static-dictionary encoding for BYTE_ARRAY data, experimental. A column
+      chunk stores one dictionary page of tokens, with this encoding, and data pages
+      whose values are sequences of codes into it; each value decodes on its own.
+      The id is provisional and private to this implementation.
+   */
+  ONPAIR = 11;
 }
 
 /**

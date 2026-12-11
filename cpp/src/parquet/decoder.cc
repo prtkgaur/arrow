@@ -53,6 +53,9 @@
 
 #include "fsst.h"  // NOLINT(build/include_subdir)
 #include "parquet/exception.h"
+#include "parquet/onpair/onpair.h"
+#include "parquet/onpair/onpair_page.h"
+#include "parquet/onpair_encoding_internal.h"
 #include "parquet/platform.h"
 #include "parquet/schema.h"
 #include "parquet/types.h"
@@ -2657,6 +2660,167 @@ class FsstDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayTyp
   std::vector<ByteArray> temp_values_;
 };
 
+// ----------------------------------------------------------------------
+// ONPAIR decoder
+//
+// Built from the chunk's dictionary page. Each data page is checked and decoded whole,
+// on its first read, into a buffer from the reader's pool, and its values are handed
+// out as views into that buffer.
+
+class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayType> {
+ public:
+  using Base = DecoderImpl;
+  using Base::num_values_;
+
+  OnPairDecoder(const ColumnDescriptor* descr, const uint8_t* dictionary,
+                int64_t dictionary_size, ::arrow::MemoryPool* pool)
+      : DecoderImpl(descr, Encoding::ONPAIR), pool_(pool) {
+    try {
+      view_.Build(
+          onpair::ParseDictionary(dictionary, static_cast<size_t>(dictionary_size)));
+    } catch (const std::invalid_argument& e) {
+      throw ParquetException("Invalid ONPAIR dictionary page: ", e.what());
+    }
+  }
+
+  // The page is checked and decoded on its first read, not here: the column reader
+  // sets every page it reaches, including pages it then skips whole.
+  void SetData(int num_values, const uint8_t* data, int len) override {
+    try {
+      const onpair::PageView v =
+          onpair::ParsePage(data, static_cast<size_t>(len), view_.num_tokens());
+      // The page stores its non-null values; the page header counts nulls as well.
+      if (v.num_rows > static_cast<uint64_t>(num_values)) {
+        throw ParquetException("ONPAIR page holds more values than its header");
+      }
+      num_values_ = static_cast<int>(v.num_rows);
+    } catch (const std::invalid_argument& e) {
+      throw ParquetException("Invalid ONPAIR page: ", e.what());
+    }
+    page_ = data;
+    page_size_ = len;
+    decoded_rows_ = -1;
+    next_ = 0;
+  }
+
+  int Decode(ByteArray* buffer, int max_values) override {
+    max_values = std::min(max_values, num_values_);
+    if (max_values > 0) DecodePage();
+    const uint8_t* base = decoded_ ? decoded_->data() : nullptr;
+    for (int i = 0; i < max_values; ++i) {
+      const int32_t begin = offsets_[next_ + i];
+      buffer[i].ptr = base + begin;
+      buffer[i].len = static_cast<uint32_t>(offsets_[next_ + i + 1] - begin);
+    }
+    next_ += max_values;
+    num_values_ -= max_values;
+    return max_values;
+  }
+
+  int DecodeSpaced(ByteArray* buffer, int num_values, int null_count,
+                   const uint8_t* valid_bits, int64_t valid_bits_offset) override {
+    if (null_count == 0) return Decode(buffer, num_values);
+    const int values = TakeValues(num_values - null_count);
+    int index = 0;
+    for (int i = 0; i < num_values; ++i) {
+      if (bit_util::GetBit(valid_bits, valid_bits_offset + i)) {
+        buffer[i] = temp_[index++];
+      } else {
+        buffer[i] = ByteArray{};
+      }
+    }
+    return values;
+  }
+
+  int DecodeArrow(int num_values, int null_count, const uint8_t* valid_bits,
+                  int64_t valid_bits_offset,
+                  typename EncodingTraits<ByteArrayType>::Accumulator* out) override {
+    const int values = TakeValues(num_values - null_count);
+    int index = 0;
+    auto visit = [&](auto* helper) {
+      return VisitBitRuns(
+          valid_bits, valid_bits_offset, num_values,
+          [&](int64_t, int64_t run_length, bool is_valid) {
+            if (!is_valid) return helper->AppendNulls(run_length);
+            for (int64_t i = 0; i < run_length; ++i, ++index) {
+              RETURN_NOT_OK(helper->AppendValue(temp_[index].ptr,
+                                                static_cast<int32_t>(temp_[index].len)));
+            }
+            return Status::OK();
+          });
+    };
+    PARQUET_THROW_NOT_OK(DispatchArrowBinaryHelper<ByteArrayType>(
+        out, num_values, /*estimated_data_length=*/{}, visit));
+    return values;
+  }
+
+  int DecodeArrow(
+      int num_values, int null_count, const uint8_t* valid_bits,
+      int64_t valid_bits_offset,
+      typename EncodingTraits<ByteArrayType>::DictAccumulator* builder) override {
+    const int values = TakeValues(num_values - null_count);
+    PARQUET_THROW_NOT_OK(builder->Reserve(num_values));
+    int index = 0;
+    PARQUET_THROW_NOT_OK(
+        VisitBitRuns(valid_bits, valid_bits_offset, num_values,
+                     [&](int64_t, int64_t run_length, bool is_valid) {
+                       if (!is_valid) return builder->AppendNulls(run_length);
+                       for (int64_t i = 0; i < run_length; ++i, ++index) {
+                         RETURN_NOT_OK(builder->Append(
+                             temp_[index].ptr, static_cast<int32_t>(temp_[index].len)));
+                       }
+                       return Status::OK();
+                     }));
+    return values;
+  }
+
+ private:
+  // The whole current page into decoded_ and offsets_, once.
+  void DecodePage() {
+    if (decoded_rows_ >= 0) return;
+    try {
+      const onpair::PageView v =
+          onpair::ParsePage(page_, static_cast<size_t>(page_size_), view_.num_tokens());
+      const int64_t capacity = static_cast<int64_t>(v.decoded_bytes) +
+                               static_cast<int64_t>(onpair::kDecodePadding);
+      if (!decoded_) {
+        PARQUET_ASSIGN_OR_THROW(decoded_,
+                                ::arrow::AllocateResizableBuffer(capacity, pool_));
+      } else {
+        PARQUET_THROW_NOT_OK(decoded_->Resize(capacity, /*shrink_to_fit=*/false));
+      }
+      offsets_.resize(static_cast<size_t>(v.num_rows) + 1);
+      onpair::DecodePage(view_, page_, static_cast<size_t>(page_size_),
+                         decoded_->mutable_data(), static_cast<size_t>(capacity),
+                         offsets_.data());
+      decoded_rows_ = static_cast<int64_t>(v.num_rows);
+    } catch (const std::invalid_argument& e) {
+      throw ParquetException("Invalid ONPAIR page: ", e.what());
+    }
+  }
+
+  // The next `n` values into temp_, all of them or a ParquetException.
+  int TakeValues(int n) {
+    temp_.resize(static_cast<size_t>(n));
+    const int decoded = Decode(temp_.data(), n);
+    if (ARROW_PREDICT_FALSE(decoded != n)) {
+      throw ParquetException("Expected to decode ", n, " values but decoded ", decoded,
+                             " values.");
+    }
+    return decoded;
+  }
+
+  onpair::StridedDictionary view_;
+  ::arrow::MemoryPool* pool_;
+  std::shared_ptr<::arrow::ResizableBuffer> decoded_;
+  std::vector<int32_t> offsets_;
+  const uint8_t* page_ = nullptr;
+  int page_size_ = 0;
+  int64_t decoded_rows_ = -1;  // -1 until the current page is decoded
+  int next_ = 0;
+  std::vector<ByteArray> temp_;
+};
+
 }  // namespace
 
 // ----------------------------------------------------------------------
@@ -2730,6 +2894,8 @@ std::unique_ptr<Decoder> MakeDecoder(Type::type type_num, Encoding::type encodin
       default:
         throw ParquetException("FSST encoding only supports BYTE_ARRAY");
     }
+  } else if (encoding == Encoding::ONPAIR) {
+    throw ParquetException("ONPAIR data pages need their dictionary page");
   } else if (encoding == Encoding::DELTA_LENGTH_BYTE_ARRAY) {
     if (type_num == Type::BYTE_ARRAY) {
       return std::make_unique<DeltaLengthByteArrayDecoder>(descr, pool);
@@ -2777,6 +2943,12 @@ std::unique_ptr<Decoder> MakeDictDecoder(Type::type type_num,
 
 }  // namespace detail
 
+std::unique_ptr<TypedDecoder<ByteArrayType>> MakeOnPairDecoder(
+    const ColumnDescriptor* descr, const uint8_t* dictionary, int64_t dictionary_size,
+    ::arrow::MemoryPool* pool) {
+  return std::make_unique<OnPairDecoder>(descr, dictionary, dictionary_size, pool);
+}
+
 std::vector<Encoding::type> SupportedEncodings(Type::type physical_type) {
   switch (physical_type) {
     case Type::BOOLEAN:
@@ -2794,7 +2966,7 @@ std::vector<Encoding::type> SupportedEncodings(Type::type physical_type) {
       return {Encoding::PLAIN, Encoding::BYTE_STREAM_SPLIT, Encoding::DELTA_BYTE_ARRAY};
     case Type::BYTE_ARRAY:
       return {Encoding::PLAIN, Encoding::DELTA_LENGTH_BYTE_ARRAY,
-              Encoding::DELTA_BYTE_ARRAY, Encoding::FSST};
+              Encoding::DELTA_BYTE_ARRAY, Encoding::FSST, Encoding::ONPAIR};
     default:
       throw ParquetException("Invalid physical type");
   }

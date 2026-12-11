@@ -205,6 +205,7 @@ set(PARQUET_SRCS
     types.cc)
 
 list(APPEND PARQUET_SRCS ${PARQUET_FSST_SOURCES})
+list(APPEND PARQUET_SRCS onpair/onpair.cc onpair/onpair_page.cc)
 set_property(SOURCE ${PARQUET_FSST_SOURCES}
              APPEND
              PROPERTY COMPILE_OPTIONS
@@ -472,6 +473,7 @@ endif()
 # Those tests need to use static linking as they access thrift-generated
 # symbols which are not exported by parquet.dll on Windows (PARQUET-1420).
 add_parquet_test(file_deserialize_test SOURCES file_deserialize_test.cc)
+add_parquet_test(onpair-test SOURCES onpair/onpair_parquet_test.cc)
 add_parquet_test(schema_test)
 
 # OnPair is an evaluation codec rather than a Parquet encoding. Keep its
@@ -532,8 +534,7 @@ if(ARROW_BUILD_BENCHMARKS AND TARGET LZ4::lz4 AND ARROW_ZSTD_LIBZSTD)
   target_include_directories(parquet-onpair-random-access-benchmark
                              PRIVATE ${PARQUET_FSST_DIR})
   target_link_libraries(parquet-onpair-random-access-benchmark
-                        PRIVATE parquet_onpair_experimental
-                                ${_parquet_onpair_library} benchmark::benchmark
+                        PRIVATE ${_parquet_onpair_library} benchmark::benchmark
                                 LZ4::lz4 ${ARROW_ZSTD_LIBZSTD})
   add_dependencies(parquet-benchmarks parquet-onpair-random-access-benchmark)
 endif()
