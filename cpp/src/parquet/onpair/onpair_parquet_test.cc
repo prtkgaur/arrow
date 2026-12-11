@@ -41,6 +41,7 @@
 #include "parquet/column_reader.h"
 #include "parquet/file_reader.h"
 #include "parquet/metadata.h"
+#include "parquet/onpair_encoding_internal.h"
 #include "parquet/properties.h"
 
 namespace parquet {
@@ -48,10 +49,28 @@ namespace {
 
 using ::arrow::Table;
 
-// `n` strings: URLs, words, empty values, single bytes of every value and long runs,
-// with a null at every seventh row when `nulls` is set, in an array built by Builder.
+// `n` strings: URLs, sentences of words, empty values, single bytes of every value
+// and long sentences, with a null at every seventh row when `nulls` is set, in an
+// array built by Builder. The words are random letters drawn from a vocabulary of
+// 4,000, so zstd cannot reduce a page to a few long matches, as on real text.
 template <typename Builder = ::arrow::StringBuilder>
 std::shared_ptr<::arrow::Array> TextColumn(int n, bool nulls) {
+  std::mt19937 rng(17);
+  std::vector<std::string> vocabulary(4000);
+  for (auto& word : vocabulary) {
+    word.resize(3 + rng() % 7);
+    for (char& c : word) c = static_cast<char>('a' + rng() % 26);
+  }
+  auto sentence = [&](int words) {
+    std::string v;
+    for (int w = 0; w < words; ++w) {
+      if (w != 0) v.push_back(' ');
+      // Common words far more often than rare ones, as in text.
+      const uint32_t r = rng() % 4000;
+      v += vocabulary[r * r / 4000];
+    }
+    return v;
+  };
   Builder builder;
   for (int i = 0; i < n; ++i) {
     if (nulls && i % 7 == 3) {
@@ -61,10 +80,11 @@ std::shared_ptr<::arrow::Array> TextColumn(int n, bool nulls) {
     std::string v;
     switch (i % 5) {
       case 0:
-        v = "https://www.example.com/catalog/item/" + std::to_string(i % 977);
+        v = "https://www.example.com/catalog/item/" +
+            std::to_string(static_cast<uint64_t>(i) * 7919 % 1000003);
         break;
       case 1:
-        v = "the quick brown fox jumps over " + std::to_string(i % 31);
+        v = sentence(4 + static_cast<int>(rng() % 5));
         break;
       case 2:
         v = "";
@@ -73,7 +93,7 @@ std::shared_ptr<::arrow::Array> TextColumn(int n, bool nulls) {
         v = std::string(1, static_cast<char>(i % 256));
         break;
       default:
-        v = std::string(100 + i % 50, static_cast<char>('a' + i % 3));
+        v = sentence(15 + static_cast<int>(rng() % 10));
         break;
     }
     ARROW_EXPECT_OK(builder.Append(v));
@@ -214,10 +234,15 @@ TEST_P(OnPairRoundTrip, NullableStrings) {
   if (!IsCodecSupported(codec)) GTEST_SKIP() << "codec not built";
   auto table = OneColumn(TextColumn(20000, /*nulls=*/true));
   auto file = Write(*table, OnPairProperties(version, codec, page_size));
-  ExpectChunkEncodings(file, Encoding::ONPAIR);
-  // The writer checks the page size after each batch of 1,024 values, so a 6,000-row
-  // group at 4 KiB pages has about six.
-  ExpectOnPairPages(file, page_size == 4096 ? 5 : 1);
+  // Under zstd these 6,000-row chunks are small enough for PLAIN to store smaller,
+  // dictionary page included, and the writer then writes PLAIN; CompressedChunks and
+  // NeverLargerThanPlain cover that choice.
+  if (codec == Compression::UNCOMPRESSED) {
+    ExpectChunkEncodings(file, Encoding::ONPAIR);
+    // The writer checks the page size after each batch of 1,024 values, so a 6,000-row
+    // group at 4 KiB pages has about six.
+    ExpectOnPairPages(file, page_size == 4096 ? 5 : 1);
+  }
   ::arrow::AssertTablesEqual(*table, *Read(file));
 }
 
@@ -302,6 +327,110 @@ TEST(OnPair, ReadAsArrowDictionary) {
   auto read = Read(file, props);
   ASSERT_EQ(read->column(0)->type()->id(), ::arrow::Type::DICTIONARY);
   EXPECT_EQ(Values(*table->column(0)), Values(*read->column(0)));
+}
+
+// Sets the OnPair hold limit for one test.
+class HoldLimit {
+ public:
+  explicit HoldLimit(int64_t bytes) : saved_(OnPairHoldLimit()) {
+    SetOnPairHoldLimitForTesting(bytes);
+  }
+  ~HoldLimit() { SetOnPairHoldLimitForTesting(saved_); }
+
+ private:
+  int64_t saved_;
+};
+
+// With a 32 KiB hold limit the dictionary is trained on the first values of each
+// chunk and the later pages are coded against it as they are cut.
+TEST(OnPair, TrainsOnPrefixAndStreams) {
+  HoldLimit limit(32 << 10);
+  auto table = OneColumn(TextColumn(20000, /*nulls=*/true));
+  for (auto version : {ParquetDataPageVersion::V1, ParquetDataPageVersion::V2}) {
+    for (auto codec : {Compression::UNCOMPRESSED, Compression::ZSTD}) {
+      if (!IsCodecSupported(codec)) continue;
+      auto file = Write(*table, OnPairProperties(version, codec, 4096));
+      if (codec == Compression::UNCOMPRESSED) {
+        ExpectChunkEncodings(file, Encoding::ONPAIR);
+        ExpectOnPairPages(file, 5);
+      }
+      ::arrow::AssertTablesEqual(*table, *Read(file));
+    }
+  }
+}
+
+// In a chunk large enough for its dictionary page to pay off, OnPair pages are written
+// and compressed under zstd, V1 and V2.
+TEST(OnPair, CompressedChunks) {
+  if (!IsCodecSupported(Compression::ZSTD)) GTEST_SKIP() << "zstd not built";
+  auto table = OneColumn(TextColumn(60000, /*nulls=*/true));
+  for (auto version : {ParquetDataPageVersion::V1, ParquetDataPageVersion::V2}) {
+    auto props = WriterProperties::Builder()
+                     .encoding("s", Encoding::ONPAIR)
+                     ->data_page_version(version)
+                     ->compression(Compression::ZSTD)
+                     ->max_row_group_length(60000)
+                     ->build();
+    auto file = Write(*table, props);
+    ExpectChunkEncodings(file, Encoding::ONPAIR);
+    ExpectOnPairPages(file, 1);
+    ::arrow::AssertTablesEqual(*table, *Read(file));
+  }
+}
+
+// The prefix decides: random bytes first make the chunk PLAIN, held pages and the
+// pages streamed after them alike.
+TEST(OnPair, PlainPrefixStreamsPlain) {
+  HoldLimit limit(16 << 10);
+  ::arrow::BinaryBuilder builder;
+  std::mt19937 rng(3);
+  for (int i = 0; i < 6000; ++i) {
+    std::string v = i < 1000 ? std::string(32, '\0')
+                             : "https://www.example.com/item/" + std::to_string(i % 50);
+    if (i < 1000) {
+      for (char& c : v) c = static_cast<char>(rng());
+    }
+    ARROW_EXPECT_OK(builder.Append(v));
+  }
+  std::shared_ptr<::arrow::Array> values;
+  ARROW_EXPECT_OK(builder.Finish(&values));
+  auto table = OneColumn(values);
+  auto file = Write(*table, OnPairProperties(ParquetDataPageVersion::V1,
+                                             Compression::UNCOMPRESSED, 4096));
+  ExpectChunkEncodings(file, Encoding::PLAIN);
+  ::arrow::AssertTablesEqual(*table, *Read(file));
+}
+
+// A chunk trained whole is written as ONPAIR only when that is smaller than PLAIN
+// under the same compressor, so an ONPAIR file is never larger than the PLAIN one by
+// more than the bytes the metadata spends naming the encoding.
+TEST(OnPair, NeverLargerThanPlain) {
+  std::mt19937 rng(11);
+  ::arrow::BinaryBuilder repeated;
+  std::string blob(1000, '\0');
+  for (char& c : blob) c = static_cast<char>(rng());
+  for (int i = 0; i < 3000; ++i) ARROW_EXPECT_OK(repeated.Append(blob));
+  std::shared_ptr<::arrow::Array> repeated_values;
+  ARROW_EXPECT_OK(repeated.Finish(&repeated_values));
+  for (const auto& values :
+       {TextColumn(20000, /*nulls=*/false), RandomBytes(5000), repeated_values}) {
+    auto table = OneColumn(values);
+    for (auto codec : {Compression::UNCOMPRESSED, Compression::ZSTD}) {
+      if (!IsCodecSupported(codec)) continue;
+      auto onpair =
+          Write(*table, OnPairProperties(ParquetDataPageVersion::V2, codec, 1 << 20));
+      auto plain = Write(*table, WriterProperties::Builder()
+                                     .disable_dictionary()
+                                     ->encoding(Encoding::PLAIN)
+                                     ->data_page_version(ParquetDataPageVersion::V2)
+                                     ->compression(codec)
+                                     ->max_row_group_length(6000)
+                                     ->build());
+      EXPECT_LE(onpair->size(), plain->size() + 64)
+          << values->type()->ToString() << " " << static_cast<int>(codec);
+      ::arrow::AssertTablesEqual(*table, *Read(onpair));
+    }
+  }
 }
 
 }  // namespace

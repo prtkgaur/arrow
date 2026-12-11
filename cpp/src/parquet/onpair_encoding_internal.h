@@ -18,11 +18,13 @@
 // What the column writer and reader need from the experimental ONPAIR encoding, whose
 // layout onpair/OnPairFormat.md specifies.
 //
-// An OnPair column chunk has one dictionary, trained on all of the chunk's values, so
-// no data page can be encoded before the last value is known. The encoder therefore
-// keeps the chunk's values and only marks where each page ends; the column writer
-// keeps each page's levels and statistics, and when the chunk closes asks the encoder
-// for the dictionary page and then for every page's values.
+// An OnPair column chunk has one dictionary, and no data page can be encoded before it
+// is trained. The encoder therefore holds the chunk's first values, up to
+// OnPairHoldLimit() bytes, and marks where each page ends; the column writer holds
+// each of those pages' levels and statistics. When the chunk closes, or the held values
+// reach the limit, the writer trains the dictionary on them and writes the dictionary
+// page and the held pages. Pages after that are encoded as they are cut, against the
+// same dictionary, so a chunk of any size holds at most the limit plus one page.
 
 #pragma once
 
@@ -40,18 +42,41 @@ class OnPairChunkEncoder {
  public:
   virtual ~OnPairChunkEncoder() = default;
 
-  /// Train the chunk's dictionary on every value put so far and return the dictionary
-  /// page body. Returns null when OnPair would not store the chunk in fewer bytes than
-  /// PLAIN, as on near-random values; PageValues then returns PLAIN values.
-  virtual std::shared_ptr<::arrow::Buffer> FinishChunk() = 0;
+  /// Whether the encoder still holds values for training.
+  virtual bool holding() const = 0;
 
-  /// Tokens in the dictionary FinishChunk returned, for the dictionary page header.
+  /// Whether the held values have reached OnPairHoldLimit().
+  virtual bool hold_limit_reached() const = 0;
+
+  /// Train the dictionary on the held values. With `whole_chunk`, nothing follows and
+  /// the dictionary keeps only the tokens the chunk uses; otherwise it also keeps every
+  /// single-byte token, so the values still to come can be coded with it.
+  virtual void Train(bool whole_chunk) = 0;
+
+  /// The dictionary page body, after Train.
+  virtual std::shared_ptr<::arrow::Buffer> DictionaryPage() = 0;
+
+  /// Tokens in the dictionary, for the dictionary page header.
   virtual int32_t num_dictionary_tokens() const = 0;
 
-  /// The values of page `k`, in the order FlushValues closed the pages: OnPair page
-  /// bodies after a dictionary, PLAIN values when FinishChunk returned null.
-  virtual std::shared_ptr<::arrow::Buffer> PageValues(int64_t k) = 0;
+  /// Pages FlushValues closed while holding, in order.
+  virtual int64_t num_held_pages() const = 0;
+
+  /// The values of held page `k`, after Train: an ONPAIR page body, or PLAIN values
+  /// when `plain`.
+  virtual std::shared_ptr<::arrow::Buffer> HeldPageValues(int64_t k, bool plain) = 0;
+
+  /// Release the held values. From here FlushValues returns each page's values,
+  /// ONPAIR against the trained dictionary, or PLAIN when `plain`.
+  virtual void Stream(bool plain) = 0;
 };
+
+/// Bytes of values an ONPAIR encoder holds before it trains: 64 MiB, unless a test
+/// set it.
+int64_t OnPairHoldLimit();
+
+/// For tests and benchmarks: the hold limit of encoders made after this call.
+void SetOnPairHoldLimitForTesting(int64_t bytes);
 
 /// A decoder for ONPAIR data pages against the dictionary page body `dictionary`.
 std::unique_ptr<TypedDecoder<ByteArrayType>> MakeOnPairDecoder(

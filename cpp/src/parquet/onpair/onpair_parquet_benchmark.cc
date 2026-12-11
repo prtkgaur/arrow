@@ -28,7 +28,12 @@
 //                               file_bytes
 //   Read/<corpus>/<encoding>    bytes_per_second of raw values decoded into Arrow
 //
-// Usage: onpair_parquet_benchmark <corpus>... [Google Benchmark flags]
+// Usage: onpair_parquet_benchmark [--onpair-hold-bytes=N] <corpus>...
+//        [Google Benchmark flags]
+//
+// --onpair-hold-bytes sets how many bytes of values the OnPair writer holds before it
+// trains, 64 MiB by default; below a chunk's size, the dictionary is trained on the
+// chunk's first values and the rest is coded against it.
 
 #include <benchmark/benchmark.h>
 
@@ -43,6 +48,7 @@
 #include "parquet/arrow/reader.h"
 #include "parquet/arrow/writer.h"
 #include "parquet/onpair/bench_common.h"
+#include "parquet/onpair_encoding_internal.h"
 #include "parquet/properties.h"
 
 namespace {
@@ -141,7 +147,15 @@ void Register(std::shared_ptr<Column> col) {
 
 int main(int argc, char** argv) {
   benchmark::Initialize(&argc, argv);
-  for (int i = 1; i < argc; ++i) Register(std::make_shared<Column>(Load(argv[i])));
+  const std::string hold = "--onpair-hold-bytes=";
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg.rfind(hold, 0) == 0) {
+      parquet::SetOnPairHoldLimitForTesting(std::stoll(arg.substr(hold.size())));
+    } else {
+      Register(std::make_shared<Column>(Load(arg)));
+    }
+  }
   benchmark::RunSpecifiedBenchmarks();
   benchmark::Shutdown();
   return 0;

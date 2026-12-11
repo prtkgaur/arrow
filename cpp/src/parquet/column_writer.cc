@@ -776,6 +776,7 @@ class ColumnWriterImpl {
       compressor_temp_buffer_ =
           std::static_pointer_cast<ResizableBuffer>(AllocateBuffer(allocator_, 0));
     }
+    onpair_holding_ = encoding_ == Encoding::ONPAIR;
     if (properties_->content_defined_chunking_enabled()) {
       auto cdc_options = properties_->content_defined_chunking_options();
       content_defined_chunker_.emplace(level_info_, cdc_options.min_chunk_size,
@@ -828,8 +829,8 @@ class ColumnWriterImpl {
     total_bytes_written_ += pager_->WriteDataPage(page);
   }
 
-  // ONPAIR trains one dictionary on all of a chunk's values, so its data pages are
-  // encoded only when the chunk closes (see onpair_encoding_internal.h). Until then a
+  // ONPAIR trains its dictionary on the chunk's first values, so those pages are
+  // encoded only once it is trained (see onpair_encoding_internal.h). Until then a
   // page is held as its encoded levels, its counts and its statistics.
   struct HeldPage {
     std::shared_ptr<Buffer> levels;  // repetition then definition levels, as encoded
@@ -846,8 +847,23 @@ class ColumnWriterImpl {
   void WriteHeldPage(const HeldPage& held, const std::shared_ptr<Buffer>& values,
                      Encoding::type encoding);
 
-  // Trains the OnPair dictionary and writes it, then the held pages.
-  virtual void WriteOnPairChunk() = 0;
+  // Whether the OnPair encoder holds as many values as it may before training.
+  virtual bool OnPairHoldLimitReached() = 0;
+  // Trains the OnPair dictionary on the held values and writes it and the held pages,
+  // or writes them as PLAIN if that stores them smaller after compression. Later pages
+  // are then cut and written as for any encoding.
+  virtual void WriteHeldOnPairPages(bool whole_chunk) = 0;
+
+  // The bytes `values` takes in a page once the column's compressor has run on it.
+  int64_t CompressedValuesSize(const Buffer& values) {
+    if (!pager_->has_compressor() || values.size() == 0) return values.size();
+    pager_->Compress(values, compressor_temp_buffer_.get());
+    const int64_t compressed = compressor_temp_buffer_->size();
+    // A V2 page keeps its values uncompressed when compression does not help.
+    return properties_->data_page_version() == ParquetDataPageVersion::V2
+               ? std::min(compressed, values.size())
+               : compressed;
+  }
 
   // Write multiple definition levels
   void WriteDefinitionLevels(int64_t num_levels, const int16_t* levels) {
@@ -935,6 +951,8 @@ class ColumnWriterImpl {
   std::vector<std::unique_ptr<DataPage>> data_pages_;
 
   std::vector<HeldPage> held_pages_;
+  // ONPAIR pages are being held for training.
+  bool onpair_holding_ = false;
   // Whether an ONPAIR dictionary page was written, which the chunk metadata lists.
   bool onpair_dictionary_ = false;
 
@@ -1012,7 +1030,7 @@ void ColumnWriterImpl::AddDataPage() {
   int64_t uncompressed_size =
       definition_levels_rle_size + repetition_levels_rle_size + values->size();
 
-  if (encoding_ == Encoding::ONPAIR) {
+  if (onpair_holding_) {
     HoldPage(definition_levels_rle_size, repetition_levels_rle_size);
   } else if (is_v1_data_page) {
     BuildDataPageV1(definition_levels_rle_size, repetition_levels_rle_size,
@@ -1028,6 +1046,10 @@ void ColumnWriterImpl::AddDataPage() {
   num_buffered_encoded_values_ = 0;
   num_buffered_rows_ = 0;
   num_buffered_nulls_ = 0;
+
+  if (onpair_holding_ && OnPairHoldLimitReached()) {
+    WriteHeldOnPairPages(/*whole_chunk=*/false);
+  }
 }
 
 void ColumnWriterImpl::HoldPage(int64_t definition_levels_rle_size,
@@ -1206,9 +1228,9 @@ void ColumnWriterImpl::BuildDataPageV2(int64_t definition_levels_rle_size,
 int64_t ColumnWriterImpl::Close() {
   if (!closed_) {
     closed_ = true;
-    if (encoding_ == Encoding::ONPAIR) {
+    if (onpair_holding_) {
       if (num_buffered_values_ > 0) AddDataPage();
-      WriteOnPairChunk();
+      if (onpair_holding_) WriteHeldOnPairPages(/*whole_chunk=*/true);
     }
     if (has_dictionary_ && !fallback_) {
       WriteDictionaryPage();
@@ -1650,22 +1672,49 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
     return Status::NotImplemented("Timestamps writing is only implemented for Int64Type");
   }
 
-  void WriteOnPairChunk() override {
+  OnPairChunkEncoder* onpair_encoder() {
     auto* chunk = dynamic_cast<OnPairChunkEncoder*>(current_encoder_.get());
     if (chunk == nullptr) throw ParquetException("ONPAIR column has no OnPair encoder");
-    const std::shared_ptr<Buffer> dictionary = chunk->FinishChunk();
-    Encoding::type values_encoding = Encoding::PLAIN;
-    if (dictionary != nullptr) {
+    return chunk;
+  }
+
+  bool OnPairHoldLimitReached() override {
+    return onpair_encoder()->hold_limit_reached();
+  }
+
+  void WriteHeldOnPairPages(bool whole_chunk) override {
+    OnPairChunkEncoder* chunk = onpair_encoder();
+    chunk->Train(whole_chunk);
+    // Price both forms of the held pages as they would be stored, after compression.
+    // The levels and the page headers are the same either way; OnPair adds its
+    // dictionary page.
+    const std::shared_ptr<Buffer> dictionary = chunk->DictionaryPage();
+    std::vector<std::shared_ptr<Buffer>> onpair_values(held_pages_.size());
+    int64_t onpair_bytes = CompressedValuesSize(*dictionary) +
+                           static_cast<int64_t>(sizeof(format::PageHeader));
+    int64_t plain_bytes = 0;
+    for (size_t k = 0; k < held_pages_.size(); ++k) {
+      onpair_values[k] = chunk->HeldPageValues(static_cast<int64_t>(k), /*plain=*/false);
+      onpair_bytes += CompressedValuesSize(*onpair_values[k]);
+      plain_bytes += CompressedValuesSize(
+          *chunk->HeldPageValues(static_cast<int64_t>(k), /*plain=*/true));
+    }
+    const bool plain = onpair_bytes >= plain_bytes;
+    encoding_ = plain ? Encoding::PLAIN : Encoding::ONPAIR;
+    if (!plain) {
       DictionaryPage page(dictionary, chunk->num_dictionary_tokens(), Encoding::ONPAIR);
       total_bytes_written_ += pager_->WriteDictionaryPage(page);
       onpair_dictionary_ = true;
-      values_encoding = Encoding::ONPAIR;
     }
     for (size_t k = 0; k < held_pages_.size(); ++k) {
-      WriteHeldPage(held_pages_[k], chunk->PageValues(static_cast<int64_t>(k)),
-                    values_encoding);
+      WriteHeldPage(held_pages_[k],
+                    plain ? chunk->HeldPageValues(static_cast<int64_t>(k), /*plain=*/true)
+                          : onpair_values[k],
+                    encoding_);
     }
     held_pages_.clear();
+    chunk->Stream(plain);
+    onpair_holding_ = false;
   }
 
   void WriteDictionaryPage() override {
