@@ -79,6 +79,7 @@ const Setting kSettings[] = {
     {"PLAIN+zstd", parquet::Encoding::PLAIN, parquet::Compression::ZSTD},
     {"PLAIN+lz4", parquet::Encoding::PLAIN, parquet::Compression::LZ4},
     {"DLBA+zstd", parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY, parquet::Compression::ZSTD},
+    {"DLBA+lz4", parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY, parquet::Compression::LZ4},
     {"DBA+zstd", parquet::Encoding::DELTA_BYTE_ARRAY, parquet::Compression::ZSTD},
     {"FSST", parquet::Encoding::FSST, parquet::Compression::UNCOMPRESSED},
     {"ONPAIR", parquet::Encoding::ONPAIR, parquet::Compression::UNCOMPRESSED},
