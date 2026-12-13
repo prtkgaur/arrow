@@ -29,6 +29,9 @@
 //   Write/<corpus>/<encoding>   bytes_per_second of raw values; counters ratio,
 //                               file_bytes and, for ONPAIR, onpair_tokens
 //   Read/<corpus>/<encoding>    bytes_per_second of raw values decoded into Arrow
+//   Decode/<corpus>/<encoding>  bytes_per_second of raw values the typed column reader
+//                               hands back as byte views: decompression and decoding,
+//                               without page-to-Arrow building
 //
 // ONPAIR-8-16 is ONPAIR training every code width from 8 to 16 bits and keeping the
 // smallest, against the writer's 12 and 16.
@@ -44,6 +47,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "arrow/array/array_binary.h"
@@ -60,6 +64,8 @@
 #include "parquet/properties.h"
 
 namespace {
+
+constexpr size_t kDecodeBatch = 65536;
 
 struct Setting {
   const char* name;
@@ -147,6 +153,24 @@ std::shared_ptr<arrow::Table> Read(const std::shared_ptr<arrow::Buffer>& file) {
   return out;
 }
 
+// Reads every value of the file's column through the typed reader into `values`, a
+// batch at a time, and returns the number of values and their total length.
+std::pair<int64_t, int64_t> DecodeValues(parquet::ParquetFileReader& file,
+                                         std::vector<parquet::ByteArray>* values) {
+  auto column =
+      std::static_pointer_cast<parquet::ByteArrayReader>(file.RowGroup(0)->Column(0));
+  int64_t rows = 0;
+  int64_t bytes = 0;
+  while (column->HasNext()) {
+    int64_t read = 0;
+    column->ReadBatch(static_cast<int64_t>(values->size()), nullptr, nullptr,
+                      values->data(), &read);
+    for (int64_t i = 0; i < read; ++i) bytes += (*values)[i].len;
+    rows += read;
+  }
+  return {rows, bytes};
+}
+
 void Register(std::shared_ptr<Column> col) {
   for (const Setting& s : kSettings) {
     if (!parquet::IsCodecSupported(s.codec)) continue;
@@ -155,6 +179,16 @@ void Register(std::shared_ptr<Column> col) {
     if (!Read(*file)->column(0)->Equals(*col->table->column(0))) {
       std::fprintf(stderr, "%s %s: the file does not read back\n", col->name.c_str(),
                    s.name);
+      std::exit(1);
+    }
+    auto reader =
+        std::shared_ptr<parquet::ParquetFileReader>(parquet::ParquetFileReader::Open(
+            std::make_shared<arrow::io::BufferReader>(*file)));
+    auto values = std::make_shared<std::vector<parquet::ByteArray>>(kDecodeBatch);
+    if (DecodeValues(*reader, values.get()) !=
+        std::make_pair(col->table->num_rows(), col->raw_bytes)) {
+      std::fprintf(stderr, "%s %s: the typed reader returns other values\n",
+                   col->name.c_str(), s.name);
       std::exit(1);
     }
     const double ratio =
@@ -175,6 +209,15 @@ void Register(std::shared_ptr<Column> col) {
         [col, file](benchmark::State& state) {
           for (auto _ : state) {
             benchmark::DoNotOptimize(Read(*file));
+            benchmark::ClobberMemory();
+          }
+          state.SetBytesProcessed(state.iterations() * col->raw_bytes);
+        });
+    benchmark::RegisterBenchmark(
+        ("Decode/" + col->name + "/" + s.name).c_str(),
+        [col, reader, values](benchmark::State& state) {
+          for (auto _ : state) {
+            benchmark::DoNotOptimize(DecodeValues(*reader, values.get()));
             benchmark::ClobberMemory();
           }
           state.SetBytesProcessed(state.iterations() * col->raw_bytes);
