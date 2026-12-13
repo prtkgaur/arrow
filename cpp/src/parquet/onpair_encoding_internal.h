@@ -79,7 +79,7 @@ class OnPairChunkEncoder {
   virtual void Stream(bool plain) = 0;
 };
 
-/// Bytes of values an ONPAIR encoder holds before it trains: 64 MiB, unless a test
+/// Estimated bytes an ONPAIR encoder holds before it trains: 64 MiB, unless a test
 /// set it.
 int64_t OnPairHoldLimit();
 
