@@ -36,8 +36,11 @@
 // ONPAIR-8-16 is ONPAIR training every code width from 8 to 16 bits and keeping the
 // smallest, against the writer's 12 and 16.
 //
-// Usage: onpair_parquet_benchmark [--onpair-hold-bytes=N] <corpus>...
+// Usage: onpair_parquet_benchmark [--onpair-hold-bytes=N] [--page-rows=N] <corpus>...
 //        [Google Benchmark flags]
+//
+// --page-rows, given before the corpora, closes every data page at N rows instead of at the writer's default of 1
+// MiB or 20,000 rows, whichever comes first.
 //
 // --onpair-hold-bytes sets how many bytes of values the OnPair writer holds before it
 // trains, 64 MiB by default; below a chunk's size, the dictionary is trained on the
@@ -45,6 +48,7 @@
 
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -66,6 +70,17 @@
 namespace {
 
 constexpr size_t kDecodeBatch = 65536;
+
+// Rows per data page when --page-rows is given, 0 for the writer's defaults.
+int64_t g_page_rows = 0;
+
+// The largest write batch of at most 1024 rows that divides `rows`, so that pages close
+// at exactly `rows` rows.
+int64_t BatchDividing(int64_t rows) {
+  int64_t batch = std::min<int64_t>(rows, 1024);
+  while (rows % batch != 0) --batch;
+  return batch;
+}
 
 struct Setting {
   const char* name;
@@ -117,6 +132,11 @@ std::shared_ptr<arrow::Buffer> Write(const Column& col, const Setting& s) {
   } else {
     builder.disable_dictionary();
   }
+  if (g_page_rows > 0) {
+    builder.max_rows_per_page(g_page_rows)
+        ->write_batch_size(BatchDividing(g_page_rows))
+        ->data_pagesize(int64_t{1} << 30);
+  }
   auto props = builder.encoding(s.encoding)
                    ->compression(s.codec)
                    ->max_row_group_length(col.table->num_rows())
@@ -141,6 +161,22 @@ int64_t OnPairTokens(const std::shared_ptr<arrow::Buffer>& file) {
   if (page == nullptr || page->type() != parquet::PageType::DICTIONARY_PAGE) return 0;
   const auto& dict = static_cast<const parquet::DictionaryPage&>(*page);
   return dict.encoding() == parquet::Encoding::ONPAIR ? dict.num_values() : 0;
+}
+
+// True if every data page of the file's column chunk, bar the last, holds exactly
+// `rows` values.
+bool PagesHoldRows(const std::shared_ptr<arrow::Buffer>& file, int64_t rows) {
+  auto reader =
+      parquet::ParquetFileReader::Open(std::make_shared<arrow::io::BufferReader>(file));
+  auto pages = reader->RowGroup(0)->GetColumnPageReader(0);
+  int64_t previous = rows;
+  while (std::shared_ptr<parquet::Page> page = pages->NextPage()) {
+    if (page->type() == parquet::PageType::DICTIONARY_PAGE) continue;
+    if (previous != rows) return false;
+    previous = static_cast<const parquet::DataPage&>(*page).num_values();
+    if (previous > rows) return false;
+  }
+  return true;
 }
 
 std::shared_ptr<arrow::Table> Read(const std::shared_ptr<arrow::Buffer>& file) {
@@ -230,10 +266,13 @@ void Register(std::shared_ptr<Column> col) {
 int main(int argc, char** argv) {
   benchmark::Initialize(&argc, argv);
   const std::string hold = "--onpair-hold-bytes=";
+  const std::string page_rows = "--page-rows=";
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg.rfind(hold, 0) == 0) {
       parquet::SetOnPairHoldLimitForTesting(std::stoll(arg.substr(hold.size())));
+    } else if (arg.rfind(page_rows, 0) == 0) {
+      g_page_rows = std::stoll(arg.substr(page_rows.size()));
     } else {
       Register(std::make_shared<Column>(Load(arg)));
     }
