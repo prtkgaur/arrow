@@ -31,11 +31,15 @@
 #include "arrow/testing/util.h"
 #include "arrow/type.h"
 #include "arrow/util/byte_stream_split_internal.h"
+#include "arrow/util/compression.h"
+#include "arrow/util/logging.h"
+#include "arrow/util/pfor/pfor_wrapper_internal.h"
 #include "arrow/visit_data_inline.h"
 
 #include "parquet/encoding.h"
 #include "parquet/platform.h"
 #include "parquet/schema.h"
+#include "parquet/types.h"
 
 using arrow::default_memory_pool;
 using arrow::MemoryPool;
@@ -1010,6 +1014,183 @@ BENCHMARK(BM_PforDecode_Int32_Narrow)->Range(MIN_RANGE, MAX_RANGE);
 BENCHMARK(BM_PforDecode_Int64_Narrow)->Range(MIN_RANGE, MAX_RANGE);
 BENCHMARK(BM_PforDecode_Int32_Wide)->Range(MIN_RANGE, MAX_RANGE);
 BENCHMARK(BM_PforDecode_Int64_Wide)->Range(MIN_RANGE, MAX_RANGE);
+
+// One INT32 page stored in several ways, each decoded whole into the same
+// output: PLAIN with LZ4 or ZSTD, DELTA_BINARY_PACKED, PFOR without the delta
+// mode, and PFOR with it in the sequential and the FastLanes layout. The page
+// has 2^20 values that climb by a random step below 2^width, drawn from
+// mt19937(42), so in the delta mode every PFOR vector packs at that width with
+// no exceptions. Each benchmark checks that its page decodes back to the values
+// before timing and reports the encoded size as page_bytes.
+constexpr int kMatchedPageValues = 1 << 20;
+
+static std::vector<int32_t> MakeMatchedPage(int width) {
+  std::mt19937 rng(42);
+  const uint32_t mask = width >= 32 ? ~0u : (1u << width) - 1;
+  std::vector<int32_t> values(kMatchedPageValues);
+  uint32_t level = 0;
+  for (auto& value : values) {
+    level += static_cast<uint32_t>(rng()) & mask;
+    value = static_cast<int32_t>(level);
+  }
+  return values;
+}
+
+static void SetMatchedPageCounters(benchmark::State& state, int64_t page_bytes) {
+  state.SetBytesProcessed(state.iterations() * kMatchedPageValues *
+                          static_cast<int64_t>(sizeof(int32_t)));
+  state.SetItemsProcessed(state.iterations() * kMatchedPageValues);
+  state.counters["page_bytes"] = static_cast<double>(page_bytes);
+}
+
+// The encoder uses its default blocks of 128 values in 4 miniblocks.
+static void BM_DeltaBitPackingMatchedPageDecode(benchmark::State& state) {
+  const std::vector<int32_t> values = MakeMatchedPage(static_cast<int>(state.range(0)));
+  auto encoder = MakeTypedEncoder<Int32Type>(Encoding::DELTA_BINARY_PACKED);
+  encoder->Put(values.data(), kMatchedPageValues);
+  std::shared_ptr<Buffer> buf = encoder->FlushValues();
+
+  auto decoder = MakeTypedDecoder<Int32Type>(Encoding::DELTA_BINARY_PACKED);
+  std::vector<int32_t> decoded(kMatchedPageValues);
+  decoder->SetData(kMatchedPageValues, buf->data(), static_cast<int>(buf->size()));
+  if (decoder->Decode(decoded.data(), kMatchedPageValues) != kMatchedPageValues ||
+      decoded != values) {
+    state.SkipWithError("the decoded page does not match the values");
+    return;
+  }
+  for (auto _ : state) {
+    decoder->SetData(kMatchedPageValues, buf->data(), static_cast<int>(buf->size()));
+    decoder->Decode(decoded.data(), kMatchedPageValues);
+    benchmark::ClobberMemory();
+  }
+  SetMatchedPageCounters(state, buf->size());
+}
+
+BENCHMARK(BM_DeltaBitPackingMatchedPageDecode)
+    ->ArgName("width")
+    ->ArgsProduct({{3, 7, 11, 16, 24}});
+
+// The PLAIN page is compressed as one block; every iteration decompresses it into
+// the same buffer and PLAIN-decodes that. Compression::LZ4 is the codec that the
+// Parquet LZ4_RAW page compression maps to.
+static void MatchedPagePlainCompressedDecode(benchmark::State& state,
+                                             Compression::type codec_type,
+                                             int compression_level) {
+  const std::vector<int32_t> values = MakeMatchedPage(static_cast<int>(state.range(0)));
+  auto encoder = MakeTypedEncoder<Int32Type>(Encoding::PLAIN);
+  encoder->Put(values.data(), kMatchedPageValues);
+  std::shared_ptr<Buffer> plain = encoder->FlushValues();
+
+  std::unique_ptr<::arrow::util::Codec> codec = GetCodec(codec_type, compression_level);
+  const int64_t max_compressed = codec->MaxCompressedLen(plain->size(), plain->data());
+  std::vector<uint8_t> compressed(static_cast<size_t>(max_compressed));
+  const int64_t compressed_bytes =
+      codec->Compress(plain->size(), plain->data(), max_compressed, compressed.data())
+          .ValueOrDie();
+
+  std::vector<uint8_t> decompressed(static_cast<size_t>(plain->size()));
+  auto decoder = MakeTypedDecoder<Int32Type>(Encoding::PLAIN);
+  std::vector<int32_t> decoded(kMatchedPageValues);
+  auto decode_page = [&]() {
+    const int64_t n = codec
+                          ->Decompress(compressed_bytes, compressed.data(), plain->size(),
+                                       decompressed.data())
+                          .ValueOrDie();
+    decoder->SetData(kMatchedPageValues, decompressed.data(), static_cast<int>(n));
+    return decoder->Decode(decoded.data(), kMatchedPageValues);
+  };
+  if (decode_page() != kMatchedPageValues || decoded != values) {
+    state.SkipWithError("the decoded page does not match the values");
+    return;
+  }
+  for (auto _ : state) {
+    decode_page();
+    benchmark::ClobberMemory();
+  }
+  SetMatchedPageCounters(state, compressed_bytes);
+}
+
+static void BM_PlainLz4MatchedPageDecode(benchmark::State& state) {
+  MatchedPagePlainCompressedDecode(state, Compression::LZ4,
+                                   ::arrow::util::kUseDefaultCompressionLevel);
+}
+
+static void BM_PlainZstdMatchedPageDecode(benchmark::State& state) {
+  MatchedPagePlainCompressedDecode(state, Compression::ZSTD, 1);
+}
+
+BENCHMARK(BM_PlainLz4MatchedPageDecode)
+    ->ArgName("width")
+    ->ArgsProduct({{3, 7, 11, 16, 24}});
+BENCHMARK(BM_PlainZstdMatchedPageDecode)
+    ->ArgName("width")
+    ->ArgsProduct({{3, 7, 11, 16, 24}});
+
+// The page is encoded through the PFOR page API rather than the Parquet encoder,
+// so that the delta mode can be turned off (every vector then takes a frame of
+// reference) or forced in either layout. It is decoded through the Parquet
+// decoder, like the other benchmarks. Byte 0 of the page is its packing mode,
+// which tells the FastLanes page from the other two, but not the page with the
+// delta mode off from the sequential delta page.
+static void MatchedPagePforDecode(benchmark::State& state,
+                                  const ::arrow::util::pfor::PforEncodeOptions& options,
+                                  uint8_t expected_packing_mode) {
+  using ::arrow::util::pfor::PforWrapper;
+  const std::vector<int32_t> values = MakeMatchedPage(static_cast<int>(state.range(0)));
+  int64_t page_bytes =
+      PforWrapper<int32_t>::GetMaxCompressedSize(kMatchedPageValues).ValueOrDie();
+  std::vector<uint8_t> page(static_cast<size_t>(page_bytes));
+  ARROW_CHECK_OK(PforWrapper<int32_t>::Encode(values.data(), kMatchedPageValues,
+                                              page.data(), &page_bytes, options));
+  if (page[0] != expected_packing_mode) {
+    state.SkipWithError("the page is not in the expected packing mode");
+    return;
+  }
+
+  auto decoder = MakeTypedDecoder<Int32Type>(Encoding::PFOR);
+  std::vector<int32_t> decoded(kMatchedPageValues);
+  decoder->SetData(kMatchedPageValues, page.data(), static_cast<int>(page_bytes));
+  if (decoder->Decode(decoded.data(), kMatchedPageValues) != kMatchedPageValues ||
+      decoded != values) {
+    state.SkipWithError("the decoded page does not match the values");
+    return;
+  }
+  for (auto _ : state) {
+    decoder->SetData(kMatchedPageValues, page.data(), static_cast<int>(page_bytes));
+    decoder->Decode(decoded.data(), kMatchedPageValues);
+    benchmark::ClobberMemory();
+  }
+  SetMatchedPageCounters(state, page_bytes);
+}
+
+static void BM_PforFrameMatchedPageDecode(benchmark::State& state) {
+  ::arrow::util::pfor::PforEncodeOptions options;
+  options.delta_enabled = false;
+  MatchedPagePforDecode(state, options, /*expected_packing_mode=*/0);
+}
+
+static void BM_PforSequentialMatchedPageDecode(benchmark::State& state) {
+  ::arrow::util::pfor::PforEncodeOptions options;
+  options.force_delta = true;
+  MatchedPagePforDecode(state, options, /*expected_packing_mode=*/0);
+}
+
+static void BM_PforFastLanesMatchedPageDecode(benchmark::State& state) {
+  ::arrow::util::pfor::PforEncodeOptions options;
+  options.force_delta = true;
+  options.packing_mode = ::arrow::util::pfor::PackingMode::kFastLanesDelta;
+  MatchedPagePforDecode(state, options, /*expected_packing_mode=*/1);
+}
+
+BENCHMARK(BM_PforFrameMatchedPageDecode)
+    ->ArgName("width")
+    ->ArgsProduct({{3, 7, 11, 16, 24}});
+BENCHMARK(BM_PforSequentialMatchedPageDecode)
+    ->ArgName("width")
+    ->ArgsProduct({{3, 7, 11, 16, 24}});
+BENCHMARK(BM_PforFastLanesMatchedPageDecode)
+    ->ArgName("width")
+    ->ArgsProduct({{3, 7, 11, 16, 24}});
 
 static void ByteArrayCustomArguments(benchmark::internal::Benchmark* b) {
   b->ArgsProduct({{8, 64, 1024}, {512, 2048}})
