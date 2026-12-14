@@ -1706,22 +1706,23 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
       plain_bytes += CompressedValuesSize(
           *chunk->HeldPageValues(static_cast<int64_t>(k), /*plain=*/true));
     }
-    const bool plain = onpair_bytes >= plain_bytes;
-    encoding_ = plain ? Encoding::PLAIN : Encoding::ONPAIR;
-    if (!plain) {
+    const bool use_plain = onpair_bytes >= plain_bytes;
+    encoding_ = use_plain ? Encoding::PLAIN : Encoding::ONPAIR;
+    if (!use_plain) {
       DictionaryPage page(dictionary, chunk->num_dictionary_tokens(), Encoding::ONPAIR);
       total_bytes_written_ += pager_->WriteDictionaryPage(page);
       onpair_dictionary_ = true;
     }
     for (size_t k = 0; k < held_pages_.size(); ++k) {
       WriteHeldPage(held_pages_[k],
-                    plain ? chunk->HeldPageValues(static_cast<int64_t>(k), /*plain=*/true)
-                          : onpair_values[k],
+                    use_plain
+                        ? chunk->HeldPageValues(static_cast<int64_t>(k), /*plain=*/true)
+                        : onpair_values[k],
                     encoding_);
     }
     held_pages_.clear();
     held_page_bytes_ = 0;
-    chunk->Stream(plain);
+    chunk->Stream(use_plain);
     onpair_holding_ = false;
   }
 

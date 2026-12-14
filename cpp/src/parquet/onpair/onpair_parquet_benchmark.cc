@@ -39,8 +39,8 @@
 // Usage: onpair_parquet_benchmark [--onpair-hold-bytes=N] [--page-rows=N] <corpus>...
 //        [Google Benchmark flags]
 //
-// --page-rows, given before the corpora, closes every data page at N rows instead of at the writer's default of 1
-// MiB or 20,000 rows, whichever comes first.
+// --page-rows, given before the corpora, closes every data page at N rows instead of at
+// the writer's default of 1 MiB or 20,000 rows, whichever comes first.
 //
 // --onpair-hold-bytes sets how many bytes of values the OnPair writer holds before it
 // trains, 64 MiB by default; below a chunk's size, the dictionary is trained on the
@@ -196,8 +196,8 @@ std::shared_ptr<arrow::Table> Read(const std::shared_ptr<arrow::Buffer>& file) {
 std::pair<int64_t, int64_t> DecodeValues(parquet::ParquetFileReader& file,
                                          std::vector<parquet::ByteArray>* values,
                                          const arrow::StringArray* source = nullptr) {
-  auto column = std::static_pointer_cast<parquet::ByteArrayReader>(
-      file.RowGroup(0)->Column(0));
+  auto column =
+      std::static_pointer_cast<parquet::ByteArrayReader>(file.RowGroup(0)->Column(0));
   int64_t rows = 0;
   int64_t bytes = 0;
   while (column->HasNext()) {
@@ -223,10 +223,12 @@ std::pair<int64_t, int64_t> DecodeValues(parquet::ParquetFileReader& file,
 }
 
 // True if the column chunk lists `encoding` among the encodings of its pages.
-bool ChunkUses(const std::shared_ptr<arrow::Buffer>& file, parquet::Encoding::type encoding) {
+bool ChunkUses(const std::shared_ptr<arrow::Buffer>& file,
+               parquet::Encoding::type encoding) {
   auto reader =
       parquet::ParquetFileReader::Open(std::make_shared<arrow::io::BufferReader>(file));
-  for (parquet::Encoding::type e : reader->metadata()->RowGroup(0)->ColumnChunk(0)->encodings()) {
+  const auto chunk = reader->metadata()->RowGroup(0)->ColumnChunk(0);
+  for (parquet::Encoding::type e : chunk->encodings()) {
     if (e == encoding) return true;
   }
   return false;
@@ -246,11 +248,28 @@ void Register(std::shared_ptr<Column> col) {
         std::shared_ptr<parquet::ParquetFileReader>(parquet::ParquetFileReader::Open(
             std::make_shared<arrow::io::BufferReader>(*file)));
     auto values = std::make_shared<std::vector<parquet::ByteArray>>(kDecodeBatch);
-    if (DecodeValues(*reader, values.get(),
-                     static_cast<const arrow::StringArray*>(col->table->column(0)->chunk(0).get())) !=
+    const auto* source =
+        static_cast<const arrow::StringArray*>(col->table->column(0)->chunk(0).get());
+    if (DecodeValues(*reader, values.get(), source) !=
         std::make_pair(col->table->num_rows(), col->raw_bytes)) {
       std::fprintf(stderr, "%s %s: the typed reader returns other values\n",
                    col->name.c_str(), s.name);
+      std::exit(1);
+    }
+    // The writer falls back from ONPAIR to PLAIN by design when that stores the column
+    // smaller, so ONPAIR reports which one it wrote; every other setting must have used
+    // the encoding it names. Dictionary settings may end in either encoding.
+    const bool used_encoding = ChunkUses(*file, s.encoding);
+    if (!used_encoding && !s.dictionary && s.encoding != parquet::Encoding::ONPAIR) {
+      std::fprintf(stderr, "%s %s: the file does not use the encoding\n",
+                   col->name.c_str(), s.name);
+      std::exit(1);
+    }
+    // A dictionary page falling back to plain closes a data page early, so the dictionary
+    // settings are not checked for page size.
+    if (g_page_rows > 0 && !s.dictionary && !PagesHoldRows(*file, g_page_rows)) {
+      std::fprintf(stderr, "%s %s: the pages do not hold %lld rows\n", col->name.c_str(),
+                   s.name, static_cast<long long>(g_page_rows));
       std::exit(1);
     }
     const double ratio =
@@ -259,13 +278,16 @@ void Register(std::shared_ptr<Column> col) {
     const double tokens = static_cast<double>(OnPairTokens(*file));
     benchmark::RegisterBenchmark(
         ("Write/" + col->name + "/" + s.name).c_str(),
-        [col, s, ratio, file_bytes, tokens](benchmark::State& state) {
+        [col, s, ratio, file_bytes, tokens, used_encoding](benchmark::State& state) {
           for (auto _ : state) benchmark::DoNotOptimize(Write(*col, s));
           state.SetBytesProcessed(state.iterations() * col->raw_bytes);
           state.SetItemsProcessed(state.iterations() * col->table->num_rows());
           state.counters["ratio"] = ratio;
           state.counters["file_bytes"] = file_bytes;
           if (tokens > 0) state.counters["onpair_tokens"] = tokens;
+          if (s.encoding == parquet::Encoding::ONPAIR) {
+            state.counters["wrote_onpair"] = used_encoding ? 1 : 0;
+          }
         });
     benchmark::RegisterBenchmark(
         ("Read/" + col->name + "/" + s.name).c_str(),
