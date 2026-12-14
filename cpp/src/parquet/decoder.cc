@@ -2737,6 +2737,10 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
                   typename EncodingTraits<ByteArrayType>::Accumulator* out) override {
     // The page is decoded, so the bytes these values take are known exactly, and the
     // builder can reserve them once and append without checking its capacity.
+    if (null_count == 0) {
+      const int appended = AppendDirect(num_values, out);
+      if (appended >= 0) return appended;
+    }
     const int first = next_;
     const int values = TakeValues(num_values - null_count);
     int64_t remaining = values == 0 ? 0 : offsets_[first + values] - offsets_[first];
@@ -2780,6 +2784,31 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
   }
 
  private:
+  // Appends the next `n` values straight from the decoded page into a BINARY or STRING
+  // builder, with no ByteArray views in between, and returns how many it appended.
+  // Returns -1, appending nothing, when the builder is of another type or the values
+  // would not fit in its current chunk.
+  int AppendDirect(int n, typename EncodingTraits<ByteArrayType>::Accumulator* out) {
+    const auto id = out->builder->type()->id();
+    if (id != ::arrow::Type::BINARY && id != ::arrow::Type::STRING) return -1;
+    if (ARROW_PREDICT_FALSE(n > num_values_)) {
+      throw ParquetException("Expected to decode ", n, " values but decoded ",
+                             num_values_, " values.");
+    }
+    if (n == 0) return 0;
+    DecodePage();
+    auto* builder = checked_cast<::arrow::BinaryBuilder*>(out->builder.get());
+    const int32_t* offsets = offsets_.data() + next_;
+    const int64_t bytes = offsets[n] - offsets[0];
+    if (builder->value_data_length() + bytes > ::arrow::kBinaryMemoryLimit) return -1;
+    PARQUET_THROW_NOT_OK(builder->Reserve(n));
+    PARQUET_THROW_NOT_OK(builder->ReserveData(bytes));
+    builder->UnsafeAppendContiguous(decoded_->data(), offsets, n);
+    next_ += n;
+    num_values_ -= n;
+    return n;
+  }
+
   // The whole current page into decoded_ and offsets_, once.
   void DecodePage() {
     if (decoded_rows_ >= 0) return;
