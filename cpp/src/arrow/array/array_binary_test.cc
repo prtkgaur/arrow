@@ -618,6 +618,23 @@ class TestStringBuilder : public ::testing::Test {
     CheckStringArray(*result_, strings, is_valid, reps);
   }
 
+  void TestAppendContiguousUnsafe() {
+    // Values after a null and an ordinary append, taken from the middle of a buffer, so
+    // the appended offsets are rebased on both sides.
+    const std::string data = "xxhelloworldabc";
+    const std::vector<offset_type> offsets = {2, 7, 7, 12, 15};
+    ASSERT_OK(builder_->Reserve(6));
+    ASSERT_OK(builder_->ReserveData(20));
+    builder_->UnsafeAppend(std::string("ab"));
+    builder_->UnsafeAppendNull();
+    builder_->UnsafeAppendContiguous(reinterpret_cast<const uint8_t*>(data.data()),
+                                     offsets.data(), 4);
+    Done();
+
+    CheckStringArray(*result_, {"ab", "", "hello", "", "world", "abc"},
+                     {1, 0, 1, 1, 1, 1});
+  }
+
   void TestExtendCurrentUnsafe() {
     std::vector<std::string> strings = {"", "bbbb", "aaaaa", "", "ccc"};
     std::vector<uint8_t> is_valid = {1, 1, 1, 0, 1};
@@ -794,6 +811,10 @@ TYPED_TEST(TestStringBuilder, TestExtendCurrent) { this->TestExtendCurrent(); }
 
 TYPED_TEST(TestStringBuilder, TestExtendCurrentUnsafe) {
   this->TestExtendCurrentUnsafe();
+}
+
+TYPED_TEST(TestStringBuilder, TestAppendContiguousUnsafe) {
+  this->TestAppendContiguousUnsafe();
 }
 
 TYPED_TEST(TestStringBuilder, TestVectorAppend) { this->TestVectorAppend(); }

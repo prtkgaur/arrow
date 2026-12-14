@@ -170,6 +170,22 @@ class BaseBinaryBuilder
                         static_cast<offset_type>(value.size()));
   }
 
+  /// \brief Append `length` non-null values whose bytes lie back to back in `data`
+  ///
+  /// Value i is `data[offsets[i], offsets[i + 1])`, so `offsets` holds `length + 1`
+  /// non-decreasing positions. The caller must have reserved `length` values and
+  /// `offsets[length] - offsets[0]` bytes of value data.
+  void UnsafeAppendContiguous(const uint8_t* data, const offset_type* offsets,
+                              int64_t length) {
+    const offset_type shift =
+        static_cast<offset_type>(value_data_builder_.length()) - offsets[0];
+    offset_type* out = offsets_builder_.mutable_data() + offsets_builder_.length();
+    for (int64_t i = 0; i < length; ++i) out[i] = offsets[i] + shift;
+    offsets_builder_.bytes_builder()->UnsafeAdvance(length * sizeof(offset_type));
+    value_data_builder_.UnsafeAppend(data + offsets[0], offsets[length] - offsets[0]);
+    UnsafeAppendToBitmap(NULLPTR, length);
+  }
+
   void UnsafeAppendNull() {
     const int64_t num_bytes = value_data_builder_.length();
     offsets_builder_.UnsafeAppend(static_cast<offset_type>(num_bytes));
