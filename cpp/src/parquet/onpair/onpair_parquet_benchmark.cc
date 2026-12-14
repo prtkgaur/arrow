@@ -49,6 +49,7 @@
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -190,21 +191,45 @@ std::shared_ptr<arrow::Table> Read(const std::shared_ptr<arrow::Buffer>& file) {
 }
 
 // Reads every value of the file's column through the typed reader into `values`, a
-// batch at a time, and returns the number of values and their total length.
+// batch at a time, and returns the number of values and their total length. With
+// `source`, also checks each value against the source column and exits on a mismatch.
 std::pair<int64_t, int64_t> DecodeValues(parquet::ParquetFileReader& file,
-                                         std::vector<parquet::ByteArray>* values) {
-  auto column =
-      std::static_pointer_cast<parquet::ByteArrayReader>(file.RowGroup(0)->Column(0));
+                                         std::vector<parquet::ByteArray>* values,
+                                         const arrow::StringArray* source = nullptr) {
+  auto column = std::static_pointer_cast<parquet::ByteArrayReader>(
+      file.RowGroup(0)->Column(0));
   int64_t rows = 0;
   int64_t bytes = 0;
   while (column->HasNext()) {
     int64_t read = 0;
     column->ReadBatch(static_cast<int64_t>(values->size()), nullptr, nullptr,
                       values->data(), &read);
-    for (int64_t i = 0; i < read; ++i) bytes += (*values)[i].len;
+    for (int64_t i = 0; i < read; ++i) {
+      const parquet::ByteArray& v = (*values)[i];
+      if (source != nullptr) {
+        const std::string_view want = source->GetView(rows + i);
+        if (v.len != want.size() ||
+            (v.len > 0 && std::memcmp(v.ptr, want.data(), v.len) != 0)) {
+          std::fprintf(stderr, "decoded value %lld differs from the source\n",
+                       static_cast<long long>(rows + i));
+          std::exit(1);
+        }
+      }
+      bytes += v.len;
+    }
     rows += read;
   }
   return {rows, bytes};
+}
+
+// True if the column chunk lists `encoding` among the encodings of its pages.
+bool ChunkUses(const std::shared_ptr<arrow::Buffer>& file, parquet::Encoding::type encoding) {
+  auto reader =
+      parquet::ParquetFileReader::Open(std::make_shared<arrow::io::BufferReader>(file));
+  for (parquet::Encoding::type e : reader->metadata()->RowGroup(0)->ColumnChunk(0)->encodings()) {
+    if (e == encoding) return true;
+  }
+  return false;
 }
 
 void Register(std::shared_ptr<Column> col) {
@@ -221,7 +246,8 @@ void Register(std::shared_ptr<Column> col) {
         std::shared_ptr<parquet::ParquetFileReader>(parquet::ParquetFileReader::Open(
             std::make_shared<arrow::io::BufferReader>(*file)));
     auto values = std::make_shared<std::vector<parquet::ByteArray>>(kDecodeBatch);
-    if (DecodeValues(*reader, values.get()) !=
+    if (DecodeValues(*reader, values.get(),
+                     static_cast<const arrow::StringArray*>(col->table->column(0)->chunk(0).get())) !=
         std::make_pair(col->table->num_rows(), col->raw_bytes)) {
       std::fprintf(stderr, "%s %s: the typed reader returns other values\n",
                    col->name.c_str(), s.name);
@@ -236,6 +262,7 @@ void Register(std::shared_ptr<Column> col) {
         [col, s, ratio, file_bytes, tokens](benchmark::State& state) {
           for (auto _ : state) benchmark::DoNotOptimize(Write(*col, s));
           state.SetBytesProcessed(state.iterations() * col->raw_bytes);
+          state.SetItemsProcessed(state.iterations() * col->table->num_rows());
           state.counters["ratio"] = ratio;
           state.counters["file_bytes"] = file_bytes;
           if (tokens > 0) state.counters["onpair_tokens"] = tokens;
@@ -248,6 +275,7 @@ void Register(std::shared_ptr<Column> col) {
             benchmark::ClobberMemory();
           }
           state.SetBytesProcessed(state.iterations() * col->raw_bytes);
+          state.SetItemsProcessed(state.iterations() * col->table->num_rows());
         });
     benchmark::RegisterBenchmark(
         ("Decode/" + col->name + "/" + s.name).c_str(),
@@ -257,6 +285,7 @@ void Register(std::shared_ptr<Column> col) {
             benchmark::ClobberMemory();
           }
           state.SetBytesProcessed(state.iterations() * col->raw_bytes);
+          state.SetItemsProcessed(state.iterations() * col->table->num_rows());
         });
   }
 }
