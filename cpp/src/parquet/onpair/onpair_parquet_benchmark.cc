@@ -47,6 +47,7 @@
 // chunk's first values and the rest is coded against it.
 
 #include <benchmark/benchmark.h>
+#include <sys/resource.h>
 
 #include <algorithm>
 #include <cstring>
@@ -180,6 +181,14 @@ bool PagesHoldRows(const std::shared_ptr<arrow::Buffer>& file, int64_t rows) {
   return true;
 }
 
+// Minor page faults the process has taken so far: the first write to freshly mapped
+// memory.
+int64_t MinorFaults() {
+  rusage usage;
+  getrusage(RUSAGE_SELF, &usage);
+  return usage.ru_minflt;
+}
+
 std::shared_ptr<arrow::Table> Read(const std::shared_ptr<arrow::Buffer>& file) {
   std::unique_ptr<parquet::arrow::FileReader> reader;
   PARQUET_ASSIGN_OR_THROW(
@@ -292,12 +301,38 @@ void Register(std::shared_ptr<Column> col) {
     benchmark::RegisterBenchmark(
         ("Read/" + col->name + "/" + s.name).c_str(),
         [col, file](benchmark::State& state) {
+          const int64_t faults = MinorFaults();
           for (auto _ : state) {
             benchmark::DoNotOptimize(Read(*file));
             benchmark::ClobberMemory();
           }
           state.SetBytesProcessed(state.iterations() * col->raw_bytes);
           state.SetItemsProcessed(state.iterations() * col->table->num_rows());
+          state.counters["page_faults"] =
+              benchmark::Counter(static_cast<double>(MinorFaults() - faults),
+                                 benchmark::Counter::kAvgIterations);
+        });
+    // The read without opening the file and parsing its footer each time.
+    benchmark::RegisterBenchmark(
+        ("ReadOpened/" + col->name + "/" + s.name).c_str(),
+        [col, file](benchmark::State& state) {
+          std::unique_ptr<parquet::arrow::FileReader> reader;
+          PARQUET_ASSIGN_OR_THROW(
+              reader,
+              parquet::arrow::OpenFile(std::make_shared<arrow::io::BufferReader>(*file),
+                                       arrow::default_memory_pool()));
+          const int64_t faults = MinorFaults();
+          for (auto _ : state) {
+            std::shared_ptr<arrow::ChunkedArray> out;
+            PARQUET_THROW_NOT_OK(reader->ReadColumn(0, &out));
+            benchmark::DoNotOptimize(out);
+            benchmark::ClobberMemory();
+          }
+          state.SetBytesProcessed(state.iterations() * col->raw_bytes);
+          state.SetItemsProcessed(state.iterations() * col->table->num_rows());
+          state.counters["page_faults"] =
+              benchmark::Counter(static_cast<double>(MinorFaults() - faults),
+                                 benchmark::Counter::kAvgIterations);
         });
     benchmark::RegisterBenchmark(
         ("Decode/" + col->name + "/" + s.name).c_str(),
