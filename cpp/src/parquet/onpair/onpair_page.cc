@@ -266,25 +266,23 @@ class CodeStream {
   uint64_t num_codes_, direct_;
 };
 
-// The number of codes up to the end of each value, checking that the counts add up
-// to the code count and that every row index entry matches them.
-// Not zero-filled: every entry is written before it is read.
-std::unique_ptr<uint32_t[]> CheckCountsAndIndex(const PageView& v) {
-  std::unique_ptr<uint32_t[]> ends(new uint32_t[v.num_rows]);
-  BitReader reader(v.counts, v.counts_size, v.count_bits);
+// Checks that the counts add up to the code count and that every row index entry
+// matches them. With `ends`, also writes there the number of codes up to the end of
+// each row.
+void CheckCountsAndIndex(const PageView& v, uint32_t* ends) {
+  BitReader counts(v.counts, v.counts_size, v.count_bits);
   uint64_t code = 0;
   for (uint64_t r = 0; r < v.num_rows; ++r) {
     if (r % kRowIndexStride == 0 &&
         ReadValue(v.index, v.index_size, r / kRowIndexStride, v.index_bits) != code) {
       Bad("page row index does not match its code counts");
     }
-    const uint32_t count = reader.Next();
+    const uint32_t count = counts.Next();
     if (count > v.num_codes - code) Bad("page code counts exceed its code count");
     code += count;
-    ends[r] = static_cast<uint32_t>(code);
+    if (ends != nullptr) ends[r] = static_cast<uint32_t>(code);
   }
   if (code != v.num_codes) Bad("page code counts do not add up to its code count");
-  return ends;
 }
 
 }  // namespace
@@ -447,7 +445,8 @@ size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t pag
   // Counts and index are checked before any byte is written. The decode then checks
   // every code against the dictionary and the output bound as it goes, and records
   // where each code's bytes start, which gives each value's offset at its first code.
-  const std::unique_ptr<uint32_t[]> ends = CheckCountsAndIndex(v);
+  const std::unique_ptr<uint32_t[]> ends(new uint32_t[v.num_rows]);
+  CheckCountsAndIndex(v, ends.get());
   std::unique_ptr<uint32_t[]> before(new uint32_t[v.num_codes + 1]);
   const size_t w =
       CodeStream(v).DecodeAllRecording(dict, out, out_capacity, before.get());
@@ -461,18 +460,7 @@ size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t pag
 }
 
 void CheckRowLocator(PageView* v) {
-  BitReader counts(v->counts, v->counts_size, v->count_bits);
-  uint64_t code = 0;
-  for (uint64_t r = 0; r < v->num_rows; ++r) {
-    if (r % kRowIndexStride == 0 &&
-        ReadValue(v->index, v->index_size, r / kRowIndexStride, v->index_bits) != code) {
-      Bad("page row index does not match its code counts");
-    }
-    const uint32_t count = counts.Next();
-    if (count > v->num_codes - code) Bad("page code counts exceed its code count");
-    code += count;
-  }
-  if (code != v->num_codes) Bad("page code counts do not add up to its code count");
+  CheckCountsAndIndex(*v, nullptr);
   v->row_locator_checked = true;
 }
 
