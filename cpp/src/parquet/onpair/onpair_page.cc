@@ -479,20 +479,8 @@ size_t DecodeRow(const StridedDictionary& dict, const PageView& v, size_t row,
   if (row >= v.num_rows) Bad("page row is out of range");
   const uint64_t block = row / kRowIndexStride;
   uint64_t first = ReadValue(v.index, v.index_size, block, v.index_bits);
-  // The counts from the row's index entry up to the row itself, at most 63, with one
-  // 8-byte load each while the section has 8 bytes left at the last of them.
-  const uint64_t begin = block * kRowIndexStride;
-  const uint64_t last_byte = (row * v.count_bits) >> 3;
-  if (v.counts_size >= 8 && last_byte <= v.counts_size - 8) {
-    const uint64_t mask = (uint64_t{1} << v.count_bits) - 1;
-    for (uint64_t bit = begin * v.count_bits; bit < row * v.count_bits;
-         bit += v.count_bits) {
-      first += (LoadLe64(v.counts + (bit >> 3)) >> (bit & 7)) & mask;
-    }
-  } else {
-    for (uint64_t k = begin; k < row; ++k) {
-      first += ReadValue(v.counts, v.counts_size, k, v.count_bits);
-    }
+  for (uint64_t k = block * kRowIndexStride; k < row; ++k) {
+    first += ReadValue(v.counts, v.counts_size, k, v.count_bits);
   }
   const uint64_t n = ReadValue(v.counts, v.counts_size, row, v.count_bits);
   if (first > v.num_codes || n > v.num_codes - first) Bad("page row overruns its codes");
