@@ -26,7 +26,7 @@
 // offset array, then the vectors.
 //
 // Vector: frame_of_reference T, width byte, num_exceptions u16, the start value T
-// (delta vectors only), 31 lane bases T (FL_ORDER vectors only), the packed
+// (delta vectors only), the lane bases (FL_ORDER vectors only), the packed
 // residuals, the exception positions u16 and the exception values T. Bits 0..6 of
 // the width byte are the width, 0 to 64; bit 7 marks a delta vector, whose packed
 // values are backward differences summed from the start value after the
@@ -38,6 +38,11 @@
 // arrow/util/fastlanes/fastlanes_order_internal.h), and its exception positions
 // are FL_ORDER positions; every other vector stays sequential. The decoder tells
 // them apart from the packing mode, the delta flag and the element count.
+//
+// The lane bases of an FL_ORDER vector are the 31 values just before each run of 32
+// values after the first. They are stored as the gaps between consecutive bases,
+// taking the start value as the first base: a u32 frame of reference, a width byte
+// from 0 to 32, and the 31 gaps minus the frame packed at that width.
 
 #pragma once
 
@@ -170,8 +175,8 @@ class PforEncodedVector {
   T start_value() const { return start_value_; }
   void set_start_value(T start_value) { start_value_ = start_value; }
 
-  /// \brief Bases of lanes 1 to 31 of an FL_ORDER delta vector, empty otherwise.
-  /// Lane l's base is the value before its run.
+  /// \brief The 31 bases of an FL_ORDER delta vector after the start value, in file
+  /// order, empty otherwise. Entry m - 1 is the value at index 32 * m - 1.
   const std::vector<T>& lane_bases() const { return lane_bases_; }
   std::vector<T>& mutable_lane_bases() { return lane_bases_; }
 
