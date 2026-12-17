@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -1480,6 +1481,26 @@ std::vector<std::pair<std::string, std::vector<int32_t>>> FastLanesDeltaCases() 
   return cases;
 }
 
+// Bytes the lane bases of a full vector of `values` take: a frame, a width byte
+// and the 31 gaps between the bases of consecutive runs, minus the frame, at the
+// narrowest width that holds them.
+int64_t StoredLaneBaseBytes(const std::vector<int32_t>& values) {
+  std::vector<int32_t> gaps;
+  uint32_t previous = static_cast<uint32_t>(values[0]);
+  for (int run = 1; run < kLanes; ++run) {
+    const auto base = static_cast<uint32_t>(values[run * 32 - 1]);
+    gaps.push_back(static_cast<int32_t>(base - previous));
+    previous = base;
+  }
+  const int32_t frame = *std::min_element(gaps.begin(), gaps.end());
+  uint32_t widest = 0;
+  for (const int32_t gap : gaps) {
+    widest = std::max(widest, static_cast<uint32_t>(gap) - static_cast<uint32_t>(frame));
+  }
+  const int64_t width = std::bit_width(widest);
+  return PforConstants::kLaneBaseHeaderSize + (31 * width + 7) / 8;
+}
+
 }  // namespace
 
 TEST(PforFastLanesTest, RoundTripsAndAddsTheLaneBases) {
@@ -1491,11 +1512,12 @@ TEST(PforFastLanesTest, RoundTripsAndAddsTheLaneBases) {
     ASSERT_EQ(DecodePage(sequential, n), values);
     ASSERT_EQ(DecodePage(fastlanes, n), values);
 
-    // Each full block adds its lane bases. The short tail stays sequential.
-    const int32_t full_blocks = n / kBlock;
-    ASSERT_EQ(fastlanes.size(), sequential.size() + static_cast<size_t>(full_blocks) *
-                                                        PforConstants::kStoredLaneBases *
-                                                        sizeof(int32_t));
+    // Each full block adds its packed lane bases. The short tail stays sequential.
+    const auto full_blocks = static_cast<size_t>(n / kBlock);
+    ASSERT_GE(fastlanes.size(),
+              sequential.size() + full_blocks * PforConstants::kLaneBaseHeaderSize);
+    ASSERT_LE(fastlanes.size(),
+              sequential.size() + full_blocks * PforConstants::kMaxLaneBaseBytes);
     ASSERT_EQ(fastlanes[0], static_cast<uint8_t>(PackingMode::kFastLanesDelta));
     ASSERT_EQ(sequential[0], static_cast<uint8_t>(PackingMode::kForBitPack));
   }
@@ -1526,10 +1548,25 @@ TEST(PforFastLanesTest, PayloadMatchesTheLayoutDefinition) {
     return v;
   };
   ASSERT_EQ(static_cast<int32_t>(next_word()), values[0]);
-  for (int lane = 1; lane < kLanes; ++lane) {
-    ASSERT_EQ(static_cast<int32_t>(next_word()), values[fastlanes::RunStart(lane) - 1])
-        << "lane " << lane;
+
+  // The lane bases are the gaps between the bases of consecutive runs, minus a
+  // frame, packed least significant bit first at the stored width.
+  const uint32_t base_frame = next_word();
+  const int base_width = *cursor++;
+  ASSERT_LE(base_width, 32);
+  uint32_t previous = static_cast<uint32_t>(values[0]);
+  for (int run = 1; run < kLanes; ++run) {
+    const auto base = static_cast<uint32_t>(values[run * 32 - 1]);
+    uint32_t residual = 0;
+    for (int bit = 0; bit < base_width; ++bit) {
+      const int position = (run - 1) * base_width + bit;
+      residual |= static_cast<uint32_t>((cursor[position / 8] >> (position % 8)) & 1)
+                  << bit;
+    }
+    ASSERT_EQ(residual, base - previous - base_frame) << "run " << run;
+    previous = base;
   }
+  cursor += (31 * base_width + 7) / 8;
 
   std::vector<uint32_t> expected(static_cast<size_t>(w) * kLanes, 0);
   for (int row = 0; row < kRows; ++row) {
@@ -1546,6 +1583,36 @@ TEST(PforFastLanesTest, PayloadMatchesTheLayoutDefinition) {
   }
   for (size_t word = 0; word < expected.size(); ++word) {
     ASSERT_EQ(next_word(), expected[word]) << "word " << word;
+  }
+}
+
+// The gaps between the bases of consecutive runs take every width from 0 to 32,
+// whether they are non-negative, mixed in sign or wrap around the 32-bit range.
+TEST(PforFastLanesTest, LaneBasesRoundTripAtEveryGapWidth) {
+  std::mt19937 rng(31);
+  for (int width = 0; width <= 32; ++width) {
+    for (int sign_mode = 0; sign_mode < 3; ++sign_mode) {
+      SCOPED_TRACE("width " + std::to_string(width) + " sign mode " +
+                   std::to_string(sign_mode));
+      const uint64_t mask = (uint64_t{1} << width) - 1;
+      std::vector<int32_t> values(kBlock);
+      uint32_t base = rng();
+      for (int run = 0; run < kLanes; ++run) {
+        uint32_t gap = static_cast<uint32_t>(rng() & mask);
+        if (sign_mode == 1 && (rng() & 1)) gap = 0u - gap;
+        if (sign_mode == 2) gap = 0u - gap;
+        base += gap;
+        for (int k = 0; k < 32; ++k) values[run * 32 + k] = static_cast<int32_t>(base);
+      }
+      const auto page = EncodePage(values, ForcedDelta(PackingMode::kFastLanesDelta));
+      ASSERT_EQ(page[0], static_cast<uint8_t>(PackingMode::kFastLanesDelta));
+      ASSERT_EQ(DecodePage(page, kBlock), values);
+
+      // The lane bases are the only difference in size from the sequential page.
+      const auto sequential = EncodePage(values, ForcedDelta(PackingMode::kForBitPack));
+      ASSERT_EQ(static_cast<int64_t>(page.size() - sequential.size()),
+                StoredLaneBaseBytes(values));
+    }
   }
 }
 
@@ -1676,11 +1743,16 @@ TEST(PforFastLanesTest, WidthZeroWithANonzeroFrame) {
   encoded.mutable_info() =
       PforVectorInfo<int32_t>(kFrame, /*bit_width=*/0,
                               /*num_exceptions=*/0, /*is_delta=*/true);
+  // The bases of the runs in file order; lane l takes the base of its run.
+  std::vector<int32_t> run_bases(kLanes);
+  for (int run = 0; run < kLanes; ++run) run_bases[run] = 1000 * run - 5;
   std::vector<int32_t> bases(kLanes);
-  for (int lane = 0; lane < kLanes; ++lane) bases[lane] = 1000 * lane - 5;
-  encoded.set_start_value(bases[0]);
-  for (int lane = 1; lane < kLanes; ++lane) {
-    encoded.mutable_lane_bases().push_back(bases[lane]);
+  for (int lane = 0; lane < kLanes; ++lane) {
+    bases[lane] = run_bases[fastlanes::RunStart(lane) / 32];
+  }
+  encoded.set_start_value(run_bases[0]);
+  for (int run = 1; run < kLanes; ++run) {
+    encoded.mutable_lane_bases().push_back(run_bases[run]);
   }
   std::vector<uint8_t> buffer(
       PforCompression<int32_t>::SerializedVectorSize(encoded, kBlock));
@@ -1778,8 +1850,8 @@ TEST(PforFastLanesTest, PlainVectorsAndTheTailStaySequential) {
   const auto fastlanes = EncodePage(values, fastlanes_delta);
   const auto sequential = EncodePage(values, PforEncodeOptions{});
   ASSERT_EQ(fastlanes[0], static_cast<uint8_t>(PackingMode::kFastLanesDelta));
-  ASSERT_EQ(fastlanes.size(),
-            sequential.size() + PforConstants::kStoredLaneBases * sizeof(int32_t));
+  ASSERT_GE(fastlanes.size(), sequential.size() + PforConstants::kLaneBaseHeaderSize);
+  ASSERT_LE(fastlanes.size(), sequential.size() + PforConstants::kMaxLaneBaseBytes);
   ASSERT_EQ(DecodePage(fastlanes, static_cast<int32_t>(values.size())), values);
 }
 
@@ -1815,11 +1887,10 @@ TEST(PforFastLanesTest, PlannedSizeMatchesEncodedSize) {
 
   PforEncodeOptions options;
   options.packing_mode = PackingMode::kFastLanesDelta;
-  constexpr int64_t kLaneBaseBits =
-      PforConstants::kStoredLaneBases * static_cast<int64_t>(sizeof(int32_t)) * 8;
   for (size_t i = 0; i < inputs.size(); ++i) {
     SCOPED_TRACE("input " + std::to_string(i));
     const std::vector<int32_t>& values = inputs[i];
+    const int64_t kLaneBaseBits = 8 * StoredLaneBaseBytes(values);
     std::vector<int32_t> scratch(kBlock);
     const PforVectorPlan<int32_t> plan = ChooseVectorPlan<int32_t>(
         values.data(), kBlock, scratch.data(), /*delta_enabled=*/true,

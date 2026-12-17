@@ -85,6 +85,126 @@ class ContainerWords {
 
 static_assert(PforConstants::kStoredLaneBases == fastlanes::kLanes - 1);
 
+// A lane's base is the value just before its run of kRunLength values; the start
+// value stands in for the first run. Runs are adjacent in the file, so
+// consecutive bases differ by about kRunLength differences. A vector stores the
+// 31 gaps between consecutive bases as a frame of reference and a bit width, and
+// the reader sums them back. `bases[m]` is the base of the run starting at file
+// index m * kRunLength.
+constexpr int kRunLength = fastlanes::kBlockSize / fastlanes::kLanes;
+static_assert(fastlanes::RunStart(1) % kRunLength == 0 &&
+              fastlanes::RunStart(fastlanes::kLanes - 1) % kRunLength == 0);
+
+struct LaneBaseCoding {
+  uint32_t frame_of_reference = 0;
+  uint8_t bit_width = 0;
+
+  int64_t stored_bytes() const {
+    return PforConstants::kLaneBaseHeaderSize +
+           bit_util::BytesForBits(static_cast<int64_t>(PforConstants::kStoredLaneBases) *
+                                  bit_width);
+  }
+};
+
+LaneBaseCoding ChooseLaneBaseCoding(const uint32_t* bases) {
+  uint32_t gaps[PforConstants::kStoredLaneBases];
+  int32_t frame = std::numeric_limits<int32_t>::max();
+  for (int m = 1; m < fastlanes::kLanes; ++m) {
+    gaps[m - 1] = bases[m] - bases[m - 1];
+    frame = std::min(frame, static_cast<int32_t>(gaps[m - 1]));
+  }
+  uint32_t max_residual = 0;
+  for (const uint32_t gap : gaps) {
+    max_residual = std::max(max_residual, gap - static_cast<uint32_t>(frame));
+  }
+  return {static_cast<uint32_t>(frame),
+          PforTypeTraits<int32_t>::BitsRequired(max_residual)};
+}
+
+// The bases of an FL_ORDER vector of `values`, in file order.
+void RunBases(const int32_t* values, uint32_t* bases) {
+  bases[0] = static_cast<uint32_t>(values[0]);
+  for (int m = 1; m < fastlanes::kLanes; ++m) {
+    bases[m] = static_cast<uint32_t>(values[m * kRunLength - 1]);
+  }
+}
+
+// The lane whose run starts at file index m * kRunLength.
+constexpr std::array<uint8_t, fastlanes::kLanes> LaneOfRun() {
+  std::array<uint8_t, fastlanes::kLanes> lanes{};
+  for (int lane = 0; lane < fastlanes::kLanes; ++lane) {
+    lanes[static_cast<size_t>(fastlanes::RunStart(lane) / kRunLength)] =
+        static_cast<uint8_t>(lane);
+  }
+  return lanes;
+}
+constexpr auto kLaneOfRun = LaneOfRun();
+
+// Sums the packed gaps onto `start`, and gives lane l the base of its run in
+// `lane_bases[l]`. `readable` is how many bytes from `packed` the page holds; a
+// 64-bit load is used while it fits and a byte-wise load for the last few gaps
+// otherwise, so no byte past the page is read.
+void UnpackLaneBases(const uint8_t* packed, int64_t readable, int bit_width,
+                     uint32_t frame_of_reference, uint32_t start, uint32_t* lane_bases) {
+  const uint64_t mask = (uint64_t{1} << bit_width) - 1;
+  uint32_t sum = start;
+  lane_bases[0] = start;
+  for (int m = 1; m < fastlanes::kLanes; ++m) {
+    const int64_t bit = static_cast<int64_t>(m - 1) * bit_width;
+    const int64_t byte = bit >> 3;
+    uint64_t word = 0;
+    if (byte + 8 <= readable) {
+      word = bit_util::FromLittleEndian(util::SafeLoadAs<uint64_t>(packed + byte));
+    } else {
+      const int64_t take = std::min<int64_t>(8, readable - byte);
+      for (int64_t i = 0; i < take; ++i) {
+        word |= static_cast<uint64_t>(packed[byte + i]) << (8 * i);
+      }
+    }
+    sum += static_cast<uint32_t>((word >> (bit & 7)) & mask) + frame_of_reference;
+    lane_bases[kLaneOfRun[static_cast<size_t>(m)]] = sum;
+  }
+}
+
+template <typename T>
+void BasesOf(T start_value, const std::vector<T>& lane_bases, uint32_t* bases) {
+  bases[0] = static_cast<uint32_t>(start_value);
+  for (int m = 1; m < fastlanes::kLanes; ++m) {
+    bases[m] = static_cast<uint32_t>(lane_bases[static_cast<size_t>(m - 1)]);
+  }
+}
+
+template <typename T>
+LaneBaseCoding LaneBaseCodingOf(T start_value, const std::vector<T>& lane_bases) {
+  uint32_t bases[fastlanes::kLanes];
+  BasesOf(start_value, lane_bases, bases);
+  return ChooseLaneBaseCoding(bases);
+}
+
+// Writes the frame, width and packed gaps of the lane bases; returns the bytes
+// written.
+template <typename T>
+int64_t StoreLaneBases(T start_value, const std::vector<T>& lane_bases, uint8_t* dest) {
+  uint32_t bases[fastlanes::kLanes];
+  BasesOf(start_value, lane_bases, bases);
+  const LaneBaseCoding coding = ChooseLaneBaseCoding(bases);
+  util::SafeStore(dest, bit_util::ToLittleEndian(coding.frame_of_reference));
+  dest[sizeof(uint32_t)] = coding.bit_width;
+  uint8_t* packed = dest + PforConstants::kLaneBaseHeaderSize;
+  const int64_t packed_bytes = coding.stored_bytes() - PforConstants::kLaneBaseHeaderSize;
+  if (coding.bit_width > 0) {
+    std::memset(packed, 0, static_cast<size_t>(packed_bytes));
+    bit_util::BitWriter writer(packed, static_cast<int>(packed_bytes));
+    for (int m = 1; m < fastlanes::kLanes; ++m) {
+      writer.PutValue(
+          static_cast<uint32_t>(bases[m] - bases[m - 1]) - coding.frame_of_reference,
+          coding.bit_width);
+    }
+    writer.Flush();
+  }
+  return coding.stored_bytes();
+}
+
 }  // namespace
 
 template <typename T>
@@ -106,14 +226,20 @@ PforEncodedVector<T> PforCompression<T>::EncodeVector(const T* values,
   }
 
   // An FL_ORDER vector also stores its lane bases, so the planner charges them.
-  constexpr int64_t kLaneBaseBits =
-      PforConstants::kStoredLaneBases * static_cast<int64_t>(sizeof(T)) * 8;
   const bool fl_order_possible =
       options.delta_enabled &&
       FastLanesApplies<T>(options.packing_mode, /*is_delta=*/true, num_elements);
+  int64_t lane_base_bits = 0;
+  if constexpr (sizeof(T) == 4) {
+    if (fl_order_possible) {
+      uint32_t bases[fastlanes::kLanes];
+      RunBases(reinterpret_cast<const int32_t*>(values), bases);
+      lane_base_bits = ChooseLaneBaseCoding(bases).stored_bytes() * 8;
+    }
+  }
   const PforVectorPlan<T> plan =
       ChooseVectorPlan<T>(values, num_elements, scratch, options.delta_enabled,
-                          options.force_delta, fl_order_possible ? kLaneBaseBits : 0);
+                          options.force_delta, lane_base_bits);
   const bool use_fl_order = plan.delta && fl_order_possible;
   const T* source = plan.delta ? scratch : values;
   T grid[sizeof(T) == 4 ? fastlanes::kBlockSize : 1];
@@ -130,8 +256,8 @@ PforEncodedVector<T> PforCompression<T>::EncodeVector(const T* values,
                                             plan.num_exceptions, plan.delta);
   result.set_start_value(plan.start_value);
   if (use_fl_order) {
-    for (int lane = 1; lane < fastlanes::kLanes; ++lane) {
-      result.mutable_lane_bases().push_back(values[fastlanes::RunStart(lane) - 1]);
+    for (int m = 1; m < fastlanes::kLanes; ++m) {
+      result.mutable_lane_bases().push_back(values[m * kRunLength - 1]);
     }
   }
 
@@ -202,10 +328,8 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
   const bool use_fl_order =
       FastLanesApplies<T>(packing_mode, info.is_delta(), num_elements);
   // The lane bases of an FL_ORDER vector follow its start value.
-  const int64_t info_bytes =
-      info.stored_bytes() +
-      (use_fl_order ? PforConstants::kStoredLaneBases * static_cast<int64_t>(sizeof(T))
-                    : 0);
+  int64_t info_bytes = info.stored_bytes();
+  if (use_fl_order) info_bytes += PforConstants::kLaneBaseHeaderSize;
   if (info_bytes > static_cast<int64_t>(data.size())) {
     return Status::Invalid("PFOR vector needs ", info_bytes,
                            " bytes of metadata but only ", data.size(), " remain");
@@ -218,12 +342,29 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
     read_ptr += sizeof(T);
   }
   uint32_t lane_bases[fastlanes::kLanes] = {};
-  if (use_fl_order) {
-    lane_bases[0] = static_cast<uint32_t>(start_value);
-    for (int lane = 1; lane < fastlanes::kLanes; ++lane) {
-      lane_bases[lane] = static_cast<uint32_t>(
-          bit_util::FromLittleEndian(util::SafeLoadAs<T>(read_ptr)));
-      read_ptr += sizeof(T);
+  if constexpr (sizeof(T) == 4) {
+    if (use_fl_order) {
+      const auto base_frame =
+          bit_util::FromLittleEndian(util::SafeLoadAs<uint32_t>(read_ptr));
+      const uint8_t base_width = read_ptr[sizeof(uint32_t)];
+      read_ptr += PforConstants::kLaneBaseHeaderSize;
+      if (base_width > PforTypeTraits<int32_t>::kMaxBitWidth) {
+        return Status::Invalid("PFOR lane base width out of range: ",
+                               static_cast<int>(base_width));
+      }
+      const int64_t packed_base_bytes = bit_util::BytesForBits(
+          static_cast<int64_t>(PforConstants::kStoredLaneBases) * base_width);
+      info_bytes += packed_base_bytes;
+      if (info_bytes > static_cast<int64_t>(data.size())) {
+        return Status::Invalid("PFOR vector needs ", info_bytes,
+                               " bytes of metadata but only ", data.size(), " remain");
+      }
+
+      // Sum the gaps from the start value; each lane takes the base of its run.
+      UnpackLaneBases(
+          read_ptr, static_cast<int64_t>(data.size()) - (info_bytes - packed_base_bytes),
+          base_width, base_frame, static_cast<uint32_t>(start_value), lane_bases);
+      read_ptr += packed_base_bytes;
     }
   }
 
@@ -402,7 +543,11 @@ int64_t PforCompression<T>::SerializedVectorSize(const PforEncodedVector<T>& vec
     size += bit_util::BytesForBits(static_cast<int64_t>(num_elements) *
                                    vec.info().bit_width());
   }
-  size += static_cast<int64_t>(vec.lane_bases().size() * sizeof(T));
+  if constexpr (sizeof(T) == 4) {
+    if (!vec.lane_bases().empty()) {
+      size += LaneBaseCodingOf(vec.start_value(), vec.lane_bases()).stored_bytes();
+    }
+  }
   size += vec.info().num_exceptions() *
           static_cast<int64_t>(sizeof(PforConstants::PositionType));
   size += vec.info().num_exceptions() * static_cast<int64_t>(sizeof(T));
@@ -448,9 +593,10 @@ Result<int64_t> PforCompression<T>::SerializeVector(const PforEncodedVector<T>& 
   if (vec.info().is_delta()) {
     util::SafeStore(write_ptr, bit_util::ToLittleEndian(vec.start_value()));
     write_ptr += sizeof(T);
-    for (const T base : vec.lane_bases()) {
-      util::SafeStore(write_ptr, bit_util::ToLittleEndian(base));
-      write_ptr += sizeof(T);
+    if constexpr (sizeof(T) == 4) {
+      if (!vec.lane_bases().empty()) {
+        write_ptr += StoreLaneBases(vec.start_value(), vec.lane_bases(), write_ptr);
+      }
     }
   }
 

@@ -395,9 +395,7 @@ Result<int64_t> PforWrapper<T>::GetMaxCompressedSize(int32_t num_values,
   // forced delta vector in FL_ORDER also carries its lane bases, which the cost
   // model charges but a forced choice does not consult.
   const int64_t lane_bases =
-      PageCanUseFastLanes<T>(vector_size)
-          ? PforConstants::kStoredLaneBases * static_cast<int64_t>(sizeof(T))
-          : 0;
+      PageCanUseFastLanes<T>(vector_size) ? PforConstants::kMaxLaneBaseBytes : 0;
   const int64_t max_vector_size = PforVectorInfo<T>::kStoredSize +
                                   static_cast<int64_t>(sizeof(T)) + lane_bases +
                                   vector_size * static_cast<int64_t>(sizeof(T)) + 1;

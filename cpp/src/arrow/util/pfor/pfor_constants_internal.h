@@ -58,6 +58,14 @@ class PforConstants {
   /// each lane of the FastLanes container but the first, whose base is the start
   /// value.
   static constexpr int kStoredLaneBases = 31;
+
+  /// The lane bases are stored as a 4-byte frame of reference and a width byte,
+  /// then the 31 gaps between consecutive bases, less the frame, packed at that
+  /// width. At width 32 the field is as large as the unpacked bases plus this
+  /// header.
+  static constexpr int64_t kLaneBaseHeaderSize = sizeof(int32_t) + sizeof(uint8_t);
+  static constexpr int64_t kMaxLaneBaseBytes =
+      kLaneBaseHeaderSize + kStoredLaneBases * static_cast<int64_t>(sizeof(int32_t));
 };
 
 /// \brief How a page lays out its delta vectors, recorded in the page header.

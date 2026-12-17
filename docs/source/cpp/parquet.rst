@@ -441,7 +441,7 @@ Encodings
   For INT32 columns,
   :func:`WriterProperties::Builder::enable_pfor_fastlanes_delta_encoding` stores
   full 1024-value delta vectors in the FastLanes layout instead, which costs up
-  to 124 bytes more per vector; it is off by default, and a reader that does
+  to 129 bytes more per vector; it is off by default, and a reader that does
   not know the layout rejects the page. This reader decodes every form.
 
 Types
