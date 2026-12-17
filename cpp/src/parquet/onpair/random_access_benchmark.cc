@@ -56,6 +56,15 @@
 //   select_P    milliseconds to read a uniform random P% of the rows, in row order,
 //               reusing work across rows of one page where the format allows it
 //
+// For OnPair, two other ways to store the dictionary page are priced beside the
+// stored one, whose token lengths take 4 bits each: the sorted tokens as
+// DELTA_BYTE_ARRAY values, and the tokens grouped by length behind one count per
+// length. Both keep the version byte and token count. Timed per corpus:
+//
+//   dict_load_us      the stored dictionary page into the decoder's 16-byte slots
+//   dict_dba_load_us  the same from the DELTA_BYTE_ARRAY form, through libparquet's
+//                     decoder
+//
 // Build (from the repo root), with libparquet from an -O3 build in cpp/build-ra:
 //   g++ -std=c++20 -O3 -march=native -Icpp/src -Icpp/build-ra/src -Icpp/thirdparty/fsst
 //   cpp/thirdparty/fsst/libfsst.cpp cpp/thirdparty/fsst/fsst_avx512.cpp
@@ -606,12 +615,86 @@ class OnPairCodec : public PagedCodec {
   std::vector<std::pair<std::string, double>> Notes() const override {
     return {{"budget", static_cast<double>(chosen_budget_)},
             {"code_bits", static_cast<double>(code_bits_)},
-            {"tokens", static_cast<double>(num_tokens_)}};
+            {"tokens", static_cast<double>(num_tokens_)},
+            {"dict_bytes", static_cast<double>(dict_page_.size())},
+            {"dict_dba_bytes", static_cast<double>(dict_dba_.size() + dict_header_bytes_)},
+            {"dict_by_length_bytes", static_cast<double>(dict_by_length_bytes_)}};
+  }
+
+  // The DELTA_BYTE_ARRAY form of the tokens, in their stored (sorted) order, and the
+  // size of the form that groups them by length with one count per length instead of
+  // a length per token. Kept out of Encode, which is timed.
+  void PriceDictionaryForms() {
+    const op::CompactDictionary dict =
+        op::ParseDictionary(dict_page_.data(), dict_page_.size());
+    const size_t n = dict.num_tokens();
+    dict_header_bytes_ = 1 + VarintBytes(n);
+    std::vector<parquet::ByteArray> tokens(n);
+    std::vector<uint64_t> per_length(op::kMaxTokenSize + 1, 0);
+    for (size_t t = 0; t < n; ++t) {
+      tokens[t] = parquet::ByteArray(static_cast<uint32_t>(dict.token_len(t)),
+                                     dict.token_ptr(t));
+      ++per_length[dict.token_len(t)];
+    }
+    auto enc = parquet::MakeTypedEncoder<parquet::ByteArrayType>(
+        parquet::Encoding::DELTA_BYTE_ARRAY);
+    enc->Put(tokens.data(), static_cast<int>(n));
+    auto buf = enc->FlushValues();
+    dict_dba_.assign(buf->data(), buf->data() + buf->size());
+    dict_by_length_bytes_ = dict_header_bytes_ + dict.logical_bytes();
+    for (size_t len = 1; len <= op::kMaxTokenSize; ++len)
+      dict_by_length_bytes_ += VarintBytes(per_length[len]);
+  }
+
+  // The stored dictionary page into the decoder's form, alone.
+  void LoadDictionary() {
+    view_.Build(op::ParseDictionary(dict_page_.data(), dict_page_.size()));
+  }
+
+  // The same from the DELTA_BYTE_ARRAY form, ending in the same decoder state.
+  void LoadDictionaryFromDba() { view_.Build(DecodeDbaDictionary()); }
+
+  // Whether the DELTA_BYTE_ARRAY form decodes back to the stored tokens.
+  bool DbaDictionaryRoundTrips() const {
+    const op::CompactDictionary stored =
+        op::ParseDictionary(dict_page_.data(), dict_page_.size());
+    const op::CompactDictionary dba = DecodeDbaDictionary();
+    return stored.offsets == dba.offsets &&
+           std::equal(stored.bytes.begin(), stored.bytes.begin() + stored.logical_bytes(),
+                      dba.bytes.begin());
   }
 
   size_t max_row_codes() const { return max_row_codes_; }
 
  private:
+  static size_t VarintBytes(uint64_t v) {
+    size_t n = 1;
+    while (v >= 0x80) {
+      v >>= 7;
+      ++n;
+    }
+    return n;
+  }
+
+  op::CompactDictionary DecodeDbaDictionary() const {
+    auto dec = parquet::MakeTypedDecoder<parquet::ByteArrayType>(
+        parquet::Encoding::DELTA_BYTE_ARRAY);
+    dec->SetData(static_cast<int>(num_tokens_), dict_dba_.data(),
+                 static_cast<int>(dict_dba_.size()));
+    std::vector<parquet::ByteArray> tokens(num_tokens_);
+    dec->Decode(tokens.data(), static_cast<int>(num_tokens_));
+    op::CompactDictionary dict;
+    dict.offsets.resize(num_tokens_ + 1);
+    dict.offsets[0] = 0;
+    for (size_t t = 0; t < num_tokens_; ++t)
+      dict.offsets[t + 1] = dict.offsets[t] + tokens[t].len;
+    dict.bytes.resize(dict.offsets[num_tokens_] + op::kMaxTokenSize, 0);
+    for (size_t t = 0; t < num_tokens_; ++t)
+      std::memcpy(dict.bytes.data() + dict.offsets[t], tokens[t].ptr, tokens[t].len);
+    dict.RecomputeMaxTokenLen();
+    return dict;
+  }
+
   size_t MaxPageRows() const {
     size_t m = 0;
     for (size_t p = 0; p < pages_->count(); ++p) m = std::max(m, pages_->rows(p));
@@ -626,6 +709,9 @@ class OnPairCodec : public PagedCodec {
   size_t num_tokens_ = 0;
   size_t code_bits_ = 0;
   std::vector<uint8_t> dict_page_;
+  std::vector<uint8_t> dict_dba_;
+  size_t dict_header_bytes_ = 0;
+  size_t dict_by_length_bytes_ = 0;
   std::vector<std::vector<uint8_t>> pages_data_;
   std::vector<int32_t> offsets_;
   std::vector<op::PageView> views_;
@@ -701,6 +787,7 @@ void MeasureCodec(const Corpus& c, const Pages& pages, const Factory& make,
        static_cast<double>(c.raw_bytes()) / static_cast<double>(codec->StoredBytes()));
   Emit(c.name, name, "stored_bytes", static_cast<double>(codec->StoredBytes()));
   Emit(c.name, name, "encode_mibs", Median(std::move(enc)));
+  if (auto* onpair = dynamic_cast<OnPairCodec*>(codec.get())) onpair->PriceDictionaryForms();
   for (const auto& [metric, value] : codec->Notes()) Emit(c.name, name, metric, value);
 
   Emit(c.name, name, "load_us", 1e6 * TimePerCall([&] { codec->Load(); }));
@@ -750,6 +837,14 @@ void MeasureCodec(const Corpus& c, const Pages& pages, const Factory& make,
                                                          out.data(), out.size());
                                  asm volatile("" ::"r"(w) : "memory");
                                }));
+  }
+
+  if (auto* onpair = dynamic_cast<OnPairCodec*>(codec.get())) {
+    Check(onpair->DbaDictionaryRoundTrips(), c.name, name, "DELTA_BYTE_ARRAY dictionary");
+    Emit(c.name, name, "dict_load_us",
+         1e6 * TimePerCall([&] { onpair->LoadDictionary(); }));
+    Emit(c.name, name, "dict_dba_load_us",
+         1e6 * TimePerCall([&] { onpair->LoadDictionaryFromDba(); }));
   }
   std::fflush(stdout);
 }
