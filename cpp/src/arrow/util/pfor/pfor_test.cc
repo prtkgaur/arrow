@@ -1572,6 +1572,100 @@ TEST(PforFastLanesTest, ExceptionsInTheFirstAndLastRowOfALane) {
       values);
 }
 
+// A spike of one value makes two exceptions, the jump up and the jump down.
+std::vector<int32_t> SmoothRunWithSpikes(std::initializer_list<int32_t> spikes) {
+  std::vector<int32_t> values = SmoothRun(kBlock, 7);
+  for (const int32_t i : spikes) values[i] += 1'000'000;
+  return values;
+}
+
+// The exception slots of a vector the encoder writes hold 0, but a slot holds
+// whatever residual the writer put there, and the exception replaces it.
+TEST(PforFastLanesTest, ExceptionsReplaceAnyResidualInTheirSlots) {
+  const auto values = SmoothRunWithSpikes({0, 100, 517, 518, 1000, 1023});
+  const auto options = ForcedDelta(PackingMode::kFastLanesDelta);
+  const auto encoded =
+      PforCompression<int32_t>::EncodeVector(values.data(), kBlock, options);
+  const int w = encoded.info().bit_width();
+  ASSERT_GT(w, 0);
+  ASSERT_GT(encoded.info().num_exceptions(), 6);
+
+  auto page = EncodePage(values, options);
+  const size_t residuals = page.size() - encoded.packed_values().size() -
+                           encoded.info().num_exceptions() *
+                               (sizeof(PforConstants::PositionType) + sizeof(int32_t));
+  for (const auto position : encoded.exception_positions()) {
+    const int bit = position / kLanes * w;
+    const size_t word = static_cast<size_t>(bit / 32 * kLanes + position % kLanes);
+    page[residuals + word * sizeof(uint32_t) + bit % 32 / 8] ^=
+        static_cast<uint8_t>(1 << (bit % 8));
+  }
+  ASSERT_EQ(DecodePage(page, kBlock), values);
+}
+
+// As in a sequential vector, FL_ORDER exceptions are patched in the order they are
+// stored, so positions that do not increase still decode.
+TEST(PforFastLanesTest, ExceptionPositionsNeedNotIncrease) {
+  const auto values = SmoothRunWithSpikes({300});
+  auto page = EncodePage(values, ForcedDelta(PackingMode::kFastLanesDelta));
+  constexpr size_t kPositionSize = sizeof(PforConstants::PositionType);
+  const size_t positions = page.size() - 2 * (kPositionSize + sizeof(int32_t));
+  const size_t exception_values = positions + 2 * kPositionSize;
+  std::swap_ranges(page.begin() + positions, page.begin() + positions + kPositionSize,
+                   page.begin() + positions + kPositionSize);
+  std::swap_ranges(page.begin() + exception_values,
+                   page.begin() + exception_values + sizeof(int32_t),
+                   page.begin() + exception_values + sizeof(int32_t));
+  ASSERT_EQ(DecodePage(page, kBlock), values);
+}
+
+// When a position repeats, the exception stored last is the one that stays, and
+// the slot it was written for keeps its residual.
+TEST(PforFastLanesTest, RepeatedExceptionPositionKeepsTheLastException) {
+  auto values = SmoothRunWithSpikes({300});
+  const auto options = ForcedDelta(PackingMode::kFastLanesDelta);
+  const auto encoded =
+      PforCompression<int32_t>::EncodeVector(values.data(), kBlock, options);
+  ASSERT_EQ(encoded.info().num_exceptions(), 2);
+  const int up = encoded.exception_positions()[0];
+  const int down = encoded.exception_positions()[1];
+
+  auto page = EncodePage(values, options);
+  constexpr size_t kPositionSize = sizeof(PforConstants::PositionType);
+  const size_t positions = page.size() - 2 * (kPositionSize + sizeof(int32_t));
+  const size_t exception_values = positions + 2 * kPositionSize;
+  // Store the up jump's position and value second, after a value never used.
+  std::copy_n(page.begin() + positions, kPositionSize,
+              page.begin() + positions + kPositionSize);
+  std::copy_n(page.begin() + exception_values, sizeof(int32_t),
+              page.begin() + exception_values + sizeof(int32_t));
+  util::SafeStore(page.data() + exception_values,
+                  bit_util::ToLittleEndian(int32_t{12345}));
+
+  // The down jump's slot holds residual 0, so its difference is the frame.
+  const auto shift = static_cast<uint32_t>(encoded.info().frame_of_reference()) -
+                     static_cast<uint32_t>(encoded.exception_values()[1]);
+  const int run_end = fastlanes::RunStart(down % kLanes) + kRows;
+  for (int i = fastlanes::FileIndex(down); i < run_end; ++i) {
+    values[i] = static_cast<int32_t>(static_cast<uint32_t>(values[i]) + shift);
+  }
+  ASSERT_NE(up, down);
+  ASSERT_EQ(DecodePage(page, kBlock), values);
+}
+
+// A constant step with a jump packs at width 0, with the jump and the start of
+// the vector as exceptions.
+TEST(PforFastLanesTest, WidthZeroWithExceptions) {
+  std::vector<int32_t> values(kBlock);
+  for (int32_t i = 0; i < kBlock; ++i) values[i] = 7 * i + (i >= 600 ? 1000 : 0);
+  const auto options = ForcedDelta(PackingMode::kFastLanesDelta);
+  const auto encoded =
+      PforCompression<int32_t>::EncodeVector(values.data(), kBlock, options);
+  ASSERT_EQ(encoded.info().bit_width(), 0);
+  ASSERT_GT(encoded.info().num_exceptions(), 0);
+  ASSERT_EQ(DecodePage(EncodePage(values, options), kBlock), values);
+}
+
 // A width-0 FL_ORDER delta vector with no exceptions has every difference equal
 // to the frame, slot 0 of each lane included, so lane l's step k is
 // base + (k + 1) * frame, as in the sequential layout. The encoder never writes a

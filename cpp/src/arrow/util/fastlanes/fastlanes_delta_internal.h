@@ -19,9 +19,11 @@
 // PrefixSumAndUntranspose runs each lane's running sum from its base down the
 // chain rows, over a block the container has already unpacked, and writes the
 // result in file order. FusedDecode does the unpack, the frame, the sums and the
-// store in one pass, so the grid is never written. The decoder uses it for a
-// vector with no exceptions, because patching has to happen between the unpack
-// and the sum.
+// store in one pass, so the grid is never written. The decoder uses it for
+// every vector whose exception positions increase, and afterwards corrects the
+// rest of each exception's run by the exception's difference. A vector whose
+// positions do not increase is patched in the grid and summed by
+// PrefixSumAndUntranspose.
 //
 // With an xsimd Arch each kernel keeps the sums of a group of lanes in registers
 // and transposes each finished tile of steps before storing it to the lanes'

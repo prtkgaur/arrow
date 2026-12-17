@@ -243,15 +243,84 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
                            " bytes but only ", data.size(), " remain");
   }
 
-  // An FL_ORDER vector is unpacked and patched in `grid`, then summed into
-  // `values` in file order.
+  // The exceptions follow the packed values. Bounds-check the positions with a
+  // max reduction first, which vectorizes; a check inside the patch loop would
+  // not.
+  const PforConstants::ExceptionCountType num_exceptions = info.num_exceptions();
+  const uint8_t* positions_ptr = read_ptr + packed_bytes;
+  const uint8_t* exception_values_ptr =
+      positions_ptr + num_exceptions * sizeof(PforConstants::PositionType);
+  auto position_at = [&](PforConstants::ExceptionCountType i) {
+    return bit_util::FromLittleEndian(util::SafeLoadAs<PforConstants::PositionType>(
+        positions_ptr + i * sizeof(PforConstants::PositionType)));
+  };
+  auto exception_at = [&](PforConstants::ExceptionCountType i) {
+    return bit_util::FromLittleEndian(
+        util::SafeLoadAs<T>(exception_values_ptr + i * sizeof(T)));
+  };
+  PforConstants::PositionType max_position = 0;
+  bool positions_increase = true;
+  for (PforConstants::ExceptionCountType i = 0; i < num_exceptions; ++i) {
+    max_position = std::max(max_position, position_at(i));
+    if (i > 0) positions_increase &= position_at(i) > position_at(i - 1);
+  }
+  if (num_exceptions > 0 && max_position >= num_elements) {
+    return Status::Invalid("PFOR exception position ", max_position,
+                           " is outside a vector of ", num_elements, " elements");
+  }
+
+  const int64_t vector_bytes = info_bytes + packed_bytes + exception_bytes;
+
+  // An FL_ORDER vector whose exception positions increase, as a writer's do, is
+  // decoded in one pass as if each exception were the residual in its slot, and
+  // each exception then corrects the rest of its lane's run by the difference.
+  if constexpr (sizeof(T) == 4) {
+    if (use_fl_order && positions_increase) {
+      const auto unsigned_for = static_cast<uint32_t>(info.frame_of_reference());
+      auto* out = reinterpret_cast<uint32_t*>(values);
+      ContainerWords words;
+      const uint8_t* container = nullptr;
+      if (info.bit_width() > 0) {
+        container = words.Native(read_ptr, info.bit_width());
+        fastlanes::FusedDecode(info.bit_width(), container, unsigned_for, lane_bases,
+                               out);
+      } else {
+        // Every difference is the frame.
+        for (int lane = 0; lane < fastlanes::kLanes; ++lane) {
+          uint32_t* run = out + fastlanes::RunStart(lane);
+          for (int k = 0; k < fastlanes::kRows; ++k) {
+            run[k] = lane_bases[lane] + static_cast<uint32_t>(k + 1) * unsigned_for;
+          }
+        }
+      }
+      for (PforConstants::ExceptionCountType i = 0; i < num_exceptions; ++i) {
+        const int position = position_at(i);
+        const uint32_t residual =
+            info.bit_width() > 0
+                ? fastlanes::ValueAt(container, info.bit_width(), position)
+                : 0;
+        const uint32_t correction =
+            static_cast<uint32_t>(exception_at(i)) - (residual + unsigned_for);
+        // The whole run is visited, so the loop has a fixed length and vectorizes.
+        const int run_start = fastlanes::RunStart(position % fastlanes::kLanes);
+        const int step = fastlanes::FileIndex(position) - run_start;
+        uint32_t* run = out + run_start;
+        for (int k = 0; k < fastlanes::kRows; ++k) {
+          run[k] += k >= step ? correction : 0;
+        }
+      }
+      return vector_bytes;
+    }
+  }
+
+  // Any other FL_ORDER vector is unpacked and patched in `grid`, then summed
+  // into `values` in file order.
   T grid[sizeof(T) == 4 ? fastlanes::kBlockSize : 1];
   T* work = use_fl_order ? grid : values;
-  bool fused = false;
 
   // Width 0 without exceptions. An FL_ORDER vector takes the general path, since
   // each lane starts from its own base.
-  if (info.bit_width() == 0 && info.num_exceptions() == 0 && !use_fl_order) {
+  if (info.bit_width() == 0 && num_exceptions == 0 && !use_fl_order) {
     if (info.is_delta()) {
       // Every difference, slot 0's included, is the frame, so value i is
       // start + (i + 1) * frame. The encoder writes such a vector only with frame
@@ -280,17 +349,8 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
     if (use_fl_order) {
       if constexpr (sizeof(T) == 4) {
         ContainerWords words;
-        if (info.num_exceptions() == 0) {
-          // Without exceptions nothing is patched between unpack and sum.
-          fastlanes::FusedDecode(info.bit_width(),
-                                 words.Native(read_ptr, info.bit_width()), unsigned_for,
-                                 lane_bases, reinterpret_cast<uint32_t*>(values));
-          fused = true;
-        } else {
-          fastlanes::UnpackBlock(info.bit_width(),
-                                 words.Native(read_ptr, info.bit_width()),
-                                 reinterpret_cast<uint32_t*>(work), unsigned_for);
-        }
+        fastlanes::UnpackBlock(info.bit_width(), words.Native(read_ptr, info.bit_width()),
+                               reinterpret_cast<uint32_t*>(work), unsigned_for);
       }
     } else if (unsigned_for == 0) {
       // Frame 0: unpack into the output, whose bits are the same as UnsignedT's.
@@ -306,43 +366,13 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
                                          /*bit_offset=*/0, readable_bytes},
           unsigned_for);
     }
-
-    read_ptr += packed_bytes;
   } else {
     // Width 0 with exceptions, or an FL_ORDER vector at width 0.
     std::fill(work, work + num_elements, info.frame_of_reference());
   }
 
-  const PforConstants::ExceptionCountType num_exceptions = info.num_exceptions();
-  if (num_exceptions > 0) {
-    const uint8_t* positions_ptr = read_ptr;
-    read_ptr += num_exceptions * sizeof(PforConstants::PositionType);
-
-    const uint8_t* values_ptr = read_ptr;
-    read_ptr += num_exceptions * sizeof(T);
-
-    // Bounds-check the positions with a max reduction first, which vectorizes;
-    // a check inside the patch loop would not.
-    PforConstants::PositionType max_position = 0;
-    for (PforConstants::ExceptionCountType i = 0; i < num_exceptions; ++i) {
-      max_position = std::max(
-          max_position,
-          bit_util::FromLittleEndian(util::SafeLoadAs<PforConstants::PositionType>(
-              positions_ptr + i * sizeof(PforConstants::PositionType))));
-    }
-    if (max_position >= num_elements) {
-      return Status::Invalid("PFOR exception position ", max_position,
-                             " is outside a vector of ", num_elements, " elements");
-    }
-
-    for (PforConstants::ExceptionCountType i = 0; i < num_exceptions; ++i) {
-      PforConstants::PositionType pos =
-          bit_util::FromLittleEndian(util::SafeLoadAs<PforConstants::PositionType>(
-              positions_ptr + i * sizeof(PforConstants::PositionType)));
-      T value =
-          bit_util::FromLittleEndian(util::SafeLoadAs<T>(values_ptr + i * sizeof(T)));
-      work[static_cast<size_t>(pos)] = value;
-    }
+  for (PforConstants::ExceptionCountType i = 0; i < num_exceptions; ++i) {
+    work[static_cast<size_t>(position_at(i))] = exception_at(i);
   }
 
   // A delta vector is summed after the patch, since its exceptions are
@@ -350,10 +380,8 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
   // differences did.
   if (use_fl_order) {
     if constexpr (sizeof(T) == 4) {
-      if (!fused) {
-        fastlanes::PrefixSumAndUntranspose(reinterpret_cast<uint32_t*>(work), lane_bases,
-                                           reinterpret_cast<uint32_t*>(values));
-      }
+      fastlanes::PrefixSumAndUntranspose(reinterpret_cast<uint32_t*>(work), lane_bases,
+                                         reinterpret_cast<uint32_t*>(values));
     }
   } else if (info.is_delta()) {
     auto acc = static_cast<UnsignedT>(start_value);
@@ -363,7 +391,7 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
     }
   }
 
-  return static_cast<int64_t>(read_ptr - data.data());
+  return vector_bytes;
 }
 
 template <typename T>
