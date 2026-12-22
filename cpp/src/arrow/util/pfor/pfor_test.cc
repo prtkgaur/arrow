@@ -1439,6 +1439,29 @@ std::vector<int32_t> SmoothRun(int32_t n, uint32_t seed) {
   return values;
 }
 
+// A spike of one value makes two exceptions, the jump up and the jump down.
+std::vector<int32_t> SmoothRunWithSpikes(std::initializer_list<int32_t> spikes) {
+  std::vector<int32_t> values = SmoothRun(kBlock, 7);
+  for (const int32_t i : spikes) values[i] += 1'000'000;
+  return values;
+}
+
+// Encodes `values` in vectors of `vector_size`, asking for the FastLanes
+// layout, and checks that the page records the sequential mode and round-trips.
+template <typename T>
+void ExpectSequentialPage(const std::vector<T>& values, int32_t vector_size) {
+  const auto n = static_cast<int32_t>(values.size());
+  const PforEncodeOptions options = ForcedDelta(PackingMode::kFastLanesDelta);
+  int64_t size = PforWrapper<T>::GetMaxCompressedSize(n, vector_size).ValueOrDie();
+  std::vector<uint8_t> page(size);
+  ASSERT_OK(
+      PforWrapper<T>::Encode(values.data(), n, vector_size, page.data(), &size, options));
+  ASSERT_EQ(page[0], static_cast<uint8_t>(PackingMode::kForBitPack));
+  std::vector<T> decoded(n);
+  ASSERT_OK(PforWrapper<T>::Decode(page.data(), size, n, decoded.data()));
+  ASSERT_EQ(decoded, values);
+}
+
 std::vector<std::pair<std::string, std::vector<int32_t>>> FastLanesDeltaCases() {
   std::vector<std::pair<std::string, std::vector<int32_t>>> cases;
   std::mt19937 rng(11);
@@ -1570,13 +1593,6 @@ TEST(PforFastLanesTest, ExceptionsInTheFirstAndLastRowOfALane) {
   ASSERT_EQ(
       DecodePage(EncodePage(values, ForcedDelta(PackingMode::kFastLanesDelta)), kBlock),
       values);
-}
-
-// A spike of one value makes two exceptions, the jump up and the jump down.
-std::vector<int32_t> SmoothRunWithSpikes(std::initializer_list<int32_t> spikes) {
-  std::vector<int32_t> values = SmoothRun(kBlock, 7);
-  for (const int32_t i : spikes) values[i] += 1'000'000;
-  return values;
 }
 
 // The exception slots of a vector the encoder writes hold 0, but a slot holds
@@ -1727,22 +1743,6 @@ TEST(PforFastLanesTest, WithDeltaOnThePageDeclaresTheMode) {
   const auto page = EncodePage(noisy, requested);
   ASSERT_EQ(page[0], static_cast<uint8_t>(PackingMode::kFastLanesDelta));
   ASSERT_EQ(DecodePage(page, kBlock), noisy);
-}
-
-// Encodes `values` in vectors of `vector_size`, asking for the FastLanes
-// layout, and checks that the page records the sequential mode and round-trips.
-template <typename T>
-void ExpectSequentialPage(const std::vector<T>& values, int32_t vector_size) {
-  const auto n = static_cast<int32_t>(values.size());
-  const PforEncodeOptions options = ForcedDelta(PackingMode::kFastLanesDelta);
-  int64_t size = PforWrapper<T>::GetMaxCompressedSize(n, vector_size).ValueOrDie();
-  std::vector<uint8_t> page(size);
-  ASSERT_OK(
-      PforWrapper<T>::Encode(values.data(), n, vector_size, page.data(), &size, options));
-  ASSERT_EQ(page[0], static_cast<uint8_t>(PackingMode::kForBitPack));
-  std::vector<T> decoded(n);
-  ASSERT_OK(PforWrapper<T>::Decode(page.data(), size, n, decoded.data()));
-  ASSERT_EQ(decoded, values);
 }
 
 // The page records the mode it applied, which is the sequential one for 8-byte

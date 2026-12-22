@@ -32,6 +32,7 @@
 #include "arrow/type.h"
 #include "arrow/util/byte_stream_split_internal.h"
 #include "arrow/util/compression.h"
+#include "arrow/util/config.h"
 #include "arrow/util/logging.h"
 #include "arrow/util/pfor/pfor_wrapper_internal.h"
 #include "arrow/visit_data_inline.h"
@@ -1070,6 +1071,7 @@ BENCHMARK(BM_DeltaBitPackingMatchedPageDecode)
     ->ArgName("width")
     ->ArgsProduct({{3, 7, 11, 16, 24}});
 
+#if defined(ARROW_WITH_LZ4) || defined(ARROW_WITH_ZSTD)
 // The PLAIN page is compressed as one block; every iteration decompresses it into
 // the same buffer and PLAIN-decodes that. Compression::LZ4 is the codec that the
 // Parquet LZ4_RAW page compression maps to.
@@ -1109,22 +1111,28 @@ static void MatchedPagePlainCompressedDecode(benchmark::State& state,
   }
   SetMatchedPageCounters(state, compressed_bytes);
 }
+#endif
 
+#ifdef ARROW_WITH_LZ4
 static void BM_PlainLz4MatchedPageDecode(benchmark::State& state) {
   MatchedPagePlainCompressedDecode(state, Compression::LZ4,
                                    ::arrow::util::kUseDefaultCompressionLevel);
 }
 
+BENCHMARK(BM_PlainLz4MatchedPageDecode)
+    ->ArgName("width")
+    ->ArgsProduct({{3, 7, 11, 16, 24}});
+#endif
+
+#ifdef ARROW_WITH_ZSTD
 static void BM_PlainZstdMatchedPageDecode(benchmark::State& state) {
   MatchedPagePlainCompressedDecode(state, Compression::ZSTD, 1);
 }
 
-BENCHMARK(BM_PlainLz4MatchedPageDecode)
-    ->ArgName("width")
-    ->ArgsProduct({{3, 7, 11, 16, 24}});
 BENCHMARK(BM_PlainZstdMatchedPageDecode)
     ->ArgName("width")
     ->ArgsProduct({{3, 7, 11, 16, 24}});
+#endif
 
 // The page is encoded through the PFOR page API rather than the Parquet encoder,
 // so that the delta mode can be turned off (every vector then takes a frame of

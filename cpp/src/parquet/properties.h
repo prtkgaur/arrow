@@ -1019,7 +1019,7 @@ class PARQUET_EXPORT WriterProperties {
     ///
     /// A reader decodes a vector stored this way with one running sum per lane
     /// instead of one for the whole vector.
-    /// The vectors that qualify are full blocks of 1024 INT32 values; every other
+    /// The vectors that qualify are full 1024-value INT32 delta vectors; every other
     /// vector is written as before. Each such vector carries 31 more base values,
     /// so the page is larger by up to 124 bytes per vector, and the cost model
     /// weighs that against the delta mode's saving.

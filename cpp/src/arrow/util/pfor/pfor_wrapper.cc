@@ -199,13 +199,8 @@ Status PforWrapper<T>::Encode(const T* values, int32_t num_values, int32_t vecto
   uint8_t* dest = comp;
 
   PforHeader header;
-  // A page is written in the layout it asks for only if the layout exists for
-  // its type and vector size, and only if the delta mode is on, since the layout
-  // is a layout of delta vectors. Otherwise the page is written sequentially and
-  // says so, so a writer can set the option once for a file of mixed column types
-  // and a reader without the layout can still read a page that does not use it.
-  // With the delta mode on, the page says FastLanes even when the planner leaves
-  // every vector on it sequential.
+  // Fall back to packing mode 0 when mode 1 does not apply; see
+  // PforEncodeOptions in pfor_internal.h.
   const bool use_fastlanes_delta = options.packing_mode == PackingMode::kFastLanesDelta &&
                                    options.delta_enabled &&
                                    PageCanUseFastLanes<T>(vector_size);

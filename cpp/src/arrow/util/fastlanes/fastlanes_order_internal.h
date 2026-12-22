@@ -31,10 +31,15 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "arrow/util/fastlanes/fastlanes_container_internal.h"
 #include "arrow/util/macros.h"
 
 namespace arrow::util::fastlanes {
+
+constexpr int kBlockSize = 1024;
+constexpr int kLanes = 32;
+constexpr int kRows = 32;
+
+static_assert(kLanes * kRows == kBlockSize);
 
 inline constexpr std::array<int, 8> kFlOrder = {0, 4, 2, 6, 1, 5, 3, 7};
 
