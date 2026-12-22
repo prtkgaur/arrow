@@ -544,7 +544,7 @@ int64_t PforCompression<T>::SerializedVectorSize(const PforEncodedVector<T>& vec
                                    vec.info().bit_width());
   }
   if constexpr (sizeof(T) == 4) {
-    if (!vec.lane_bases().empty()) {
+    if (vec.info().is_delta() && !vec.lane_bases().empty()) {
       size += LaneBaseCodingOf(vec.start_value(), vec.lane_bases()).stored_bytes();
     }
   }
@@ -558,6 +558,19 @@ template <typename T>
 Result<int64_t> PforCompression<T>::SerializeVector(const PforEncodedVector<T>& vec,
                                                     int32_t num_elements,
                                                     std::span<uint8_t> dest) {
+  if (!vec.lane_bases().empty()) {
+    if constexpr (sizeof(T) != 4) {
+      return Status::Invalid("PFOR lane bases are only valid for 4-byte delta vectors");
+    } else if (!vec.info().is_delta()) {
+      return Status::Invalid("PFOR non-delta vector must not carry lane bases");
+    } else if (vec.lane_bases().size() !=
+               static_cast<size_t>(PforConstants::kStoredLaneBases)) {
+      return Status::Invalid("PFOR vector has ", vec.lane_bases().size(),
+                             " lane bases but FL_ORDER requires ",
+                             PforConstants::kStoredLaneBases);
+    }
+  }
+
   const int64_t needed = SerializedVectorSize(vec, num_elements);
   if (static_cast<int64_t>(dest.size()) < needed) {
     return Status::Invalid("PFOR vector needs ", needed, " bytes to serialize but only ",

@@ -1890,11 +1890,11 @@ TEST(PforFastLanesTest, PlannedSizeMatchesEncodedSize) {
   for (size_t i = 0; i < inputs.size(); ++i) {
     SCOPED_TRACE("input " + std::to_string(i));
     const std::vector<int32_t>& values = inputs[i];
-    const int64_t kLaneBaseBits = 8 * StoredLaneBaseBytes(values);
+    const int64_t lane_base_bits = 8 * StoredLaneBaseBytes(values);
     std::vector<int32_t> scratch(kBlock);
     const PforVectorPlan<int32_t> plan = ChooseVectorPlan<int32_t>(
         values.data(), kBlock, scratch.data(), /*delta_enabled=*/true,
-        /*force_delta=*/false, kLaneBaseBits);
+        /*force_delta=*/false, lane_base_bits);
     ASSERT_EQ((plan.cost_bits - static_cast<int64_t>(kBlock) * plan.bit_width) % 8, 0);
 
     const auto encoded =
@@ -1929,18 +1929,41 @@ TEST(PforFastLanesTest, RejectsModeOneWithAnotherVectorSize) {
 }
 
 TEST(PforFastLanesTest, RejectsTruncatedLaneBases) {
-  const auto page =
-      EncodePage(SmoothRun(kBlock, 17), ForcedDelta(PackingMode::kFastLanesDelta));
+  const std::vector<int32_t> values = SmoothRun(kBlock, 17);
+  const auto page = EncodePage(values, ForcedDelta(PackingMode::kFastLanesDelta));
+  const auto lane_base_bytes = static_cast<size_t>(StoredLaneBaseBytes(values));
+  ASSERT_GT(lane_base_bytes, static_cast<size_t>(PforConstants::kLaneBaseHeaderSize));
   // The bases follow the header, the one offset, the vector info and the start
   // value. A page that ends inside them must be an error, not a short read.
   const size_t bases_start = PforConstants::kHeaderSize + sizeof(int32_t) +
                              PforVectorInfo<int32_t>::kStoredSize + sizeof(int32_t);
-  for (size_t kept : {size_t{0}, size_t{4}, size_t{123}}) {
+  for (size_t kept :
+       {size_t{0}, size_t{4}, static_cast<size_t>(PforConstants::kLaneBaseHeaderSize),
+        lane_base_bytes - 1}) {
     SCOPED_TRACE(kept);
     std::vector<int32_t> decoded(kBlock);
     ASSERT_RAISES(Invalid, PforWrapper<int32_t>::Decode(
                                page.data(), static_cast<int64_t>(bases_start + kept),
                                kBlock, decoded.data()));
+  }
+}
+
+TEST(PforFastLanesTest, RejectsOutOfRangeLaneBaseWidth) {
+  auto page =
+      EncodePage(SmoothRun(kBlock, 17), ForcedDelta(PackingMode::kFastLanesDelta));
+  const size_t base_width_offset = PforConstants::kHeaderSize + sizeof(int32_t) +
+                                   PforVectorInfo<int32_t>::kStoredSize +
+                                   sizeof(int32_t) + sizeof(uint32_t);
+  for (uint8_t bad_width : {uint8_t{33}, uint8_t{255}}) {
+    SCOPED_TRACE(static_cast<int>(bad_width));
+    page[base_width_offset] = bad_width;
+    std::vector<int32_t> decoded(kBlock);
+    const Status status = PforWrapper<int32_t>::Decode(
+        page.data(), static_cast<int64_t>(page.size()), kBlock, decoded.data());
+    ASSERT_RAISES(Invalid, status);
+    EXPECT_NE(status.message().find("PFOR lane base width out of range"),
+              std::string::npos)
+        << status.message();
   }
 }
 
