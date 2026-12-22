@@ -74,11 +74,8 @@ class ARROW_EXPORT PforWrapper {
   /// \param[in,out] comp_size input: available buffer size, which must be at
   ///                least GetMaxCompressedSize(num_values, vector_size);
   ///                output: bytes written
-  /// \param[in] options what the encoder is allowed to choose. A request for
-  ///            PackingMode::kFastLanesDelta on a page that cannot use it (INT64,
-  ///            or a vector size other than kPforVectorSize) writes packing mode 0
-  ///            instead of failing, so one setting covers a file of mixed column
-  ///            types.
+  /// \param[in] options what the encoder is allowed to choose; see
+  ///            PforEncodeOptions in pfor_internal.h for mode-1 fallback rules
   /// \return Status::OK on success, or an error if the arguments are invalid
   static Status Encode(const T* values, int32_t num_values, int32_t vector_size,
                        uint8_t* comp, int64_t* comp_size,

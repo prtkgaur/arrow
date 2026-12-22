@@ -228,10 +228,9 @@ class ARROW_EXPORT PforCompression {
   /// \param[in] data span over the compressed vector data
   /// \param[in] num_elements number of elements in this vector
   /// \param[out] values output buffer for num_elements decoded integers
-  /// \param[in] packing_mode the packing mode the page header declares: the two
-  ///            layouts of a delta vector take the same number of payload bytes,
-  ///            so reading one as the other yields wrong values rather than a
-  ///            length error
+  /// \param[in] packing_mode the packing mode the page header declares: mode 1
+  ///            adds lane bases and stores residuals in FL_ORDER, so the decoder
+  ///            must use it to parse the lane bases and untranspose
   /// \return number of bytes consumed from data, or error
   static Result<int64_t> DecodeVector(std::span<const uint8_t> data, int32_t num_elements,
                                       T* values, PackingMode packing_mode);

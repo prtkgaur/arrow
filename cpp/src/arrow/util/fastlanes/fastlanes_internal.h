@@ -25,6 +25,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 
 #include "arrow/util/fastlanes/fastlanes_order_internal.h"
 #include "arrow/util/visibility.h"
@@ -49,5 +50,25 @@ ARROW_EXPORT void PrefixSumAndUntranspose(uint32_t* grid, const uint32_t* bases,
 /// one pass.
 ARROW_EXPORT void FusedDecode(uint8_t bit_width, const uint8_t* packed, uint32_t frame,
                               const uint32_t* bases, uint32_t* out);
+
+/// \brief The value at position `position` of a block packed at `bit_width` bits,
+/// for a width from 1 to 32.
+inline uint32_t ValueAt(const uint8_t* packed, int bit_width, int position) {
+  const int lane = position % kLanes;
+  const int start_bit = position / kLanes * bit_width;
+  const int word = start_bit / 32;
+  const int shift = start_bit % 32;
+  auto load_word = [packed](int index) {
+    uint32_t w;
+    std::memcpy(&w, packed + index * sizeof(uint32_t), sizeof(w));
+    return w;
+  };
+  uint64_t v = load_word(word * kLanes + lane) >> shift;
+  if (shift + bit_width > 32) {
+    v |= static_cast<uint64_t>(load_word((word + 1) * kLanes + lane)) << (32 - shift);
+  }
+  const uint32_t mask = bit_width >= 32 ? ~0u : (1u << bit_width) - 1;
+  return static_cast<uint32_t>(v) & mask;
+}
 
 }  // namespace arrow::util::fastlanes

@@ -31,7 +31,6 @@
 #include "arrow/util/endian.h"
 #include "arrow/util/fastlanes/fastlanes_internal.h"
 #include "arrow/util/logging.h"
-#include "arrow/util/macros.h"
 #include "arrow/util/pfor/pfor_plan_internal.h"
 #include "arrow/util/ubsan.h"
 
@@ -318,9 +317,9 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
   T grid[sizeof(T) == 4 ? fastlanes::kBlockSize : 1];
   T* work = use_fl_order ? grid : values;
 
-  // Width 0 without exceptions. An FL_ORDER vector takes the general path, since
-  // each lane starts from its own base.
-  if (info.bit_width() == 0 && num_exceptions == 0 && !use_fl_order) {
+  // Width 0 without exceptions; FL_ORDER vectors with no exceptions returned
+  // above.
+  if (info.bit_width() == 0 && num_exceptions == 0) {
     if (info.is_delta()) {
       // Every difference, slot 0's included, is the frame, so value i is
       // start + (i + 1) * frame. The encoder writes such a vector only with frame
@@ -367,7 +366,8 @@ Result<int64_t> PforCompression<T>::DecodeVector(std::span<const uint8_t> data,
           unsigned_for);
     }
   } else {
-    // Width 0 with exceptions, or an FL_ORDER vector at width 0.
+    // Width 0 with exceptions (sequential, or FL_ORDER with non-increasing
+    // exception positions).
     std::fill(work, work + num_elements, info.frame_of_reference());
   }
 

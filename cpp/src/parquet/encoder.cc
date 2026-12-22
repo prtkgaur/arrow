@@ -1963,9 +1963,9 @@ std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encodin
             "DELTA_BYTE_ARRAY only supports BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY");
     }
   } else if (encoding == Encoding::PFOR) {
-    // The delta mode is a per-column option, so it is read off the properties
-    // rather than baked into the encoder. A caller with no properties to hand --
-    // the encoding tests, and MakeTypedEncoder's default -- gets the default.
+    // The delta mode and its layout are per-column options; callers without
+    // properties get the defaults. See PforEncodeOptions in pfor_internal.h for
+    // mode-1 fallback rules.
     ::arrow::util::pfor::PforEncodeOptions options;
     if (properties != nullptr && descr != nullptr) {
       const PforDeltaMode mode = properties->pfor_options(descr->path()).delta_mode;

@@ -53,9 +53,7 @@ class PforConstants {
   static constexpr int64_t kHeaderSize =
       sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint8_t) + sizeof(int32_t);
 
-  /// Lane bases an FL_ORDER delta vector stores after its start value: one for
-  /// each lane of the FastLanes container but the first, whose base is the start
-  /// value.
+  /// Number of lane bases stored in an FL_ORDER delta vector; see pfor_internal.h.
   static constexpr int kStoredLaneBases = 31;
 };
 

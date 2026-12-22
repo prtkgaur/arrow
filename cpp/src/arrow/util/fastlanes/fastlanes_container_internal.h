@@ -37,15 +37,10 @@
 
 #include <xsimd/xsimd.hpp>
 
+#include "arrow/util/fastlanes/fastlanes_order_internal.h"
 #include "arrow/util/macros.h"
 
 namespace arrow::util::fastlanes {
-
-constexpr int kBlockSize = 1024;
-constexpr int kLanes = 32;
-constexpr int kRows = 32;
-
-static_assert(kLanes * kRows == kBlockSize);
 
 /// \brief The low `bits` bits set, or every bit when `bits` is 32.
 constexpr uint32_t LowBits(int bits) { return bits >= 32 ? ~0u : (1u << bits) - 1; }
@@ -206,20 +201,5 @@ void UnpackBlock(const uint8_t* ARROW_RESTRICT packed, uint32_t* ARROW_RESTRICT 
 }
 
 }  // namespace detail
-
-/// \brief The value at position `position` of a block packed at `bit_width` bits,
-/// for a width from 1 to 32.
-inline uint32_t ValueAt(const uint8_t* packed, int bit_width, int position) {
-  const int lane = position % kLanes;
-  const int start_bit = position / kLanes * bit_width;
-  const int word = start_bit / 32;
-  const int shift = start_bit % 32;
-  uint64_t v = detail::LoadWord(packed, word * kLanes + lane) >> shift;
-  if (shift + bit_width > 32) {
-    v |= static_cast<uint64_t>(detail::LoadWord(packed, (word + 1) * kLanes + lane))
-         << (32 - shift);
-  }
-  return static_cast<uint32_t>(v) & LowBits(bit_width);
-}
 
 }  // namespace arrow::util::fastlanes
