@@ -68,16 +68,17 @@ ARROW_FORCE_INLINE void TransposeSquare(Batch<Arch>* tile) {
   if constexpr (kPass < kN) {
     Batch<Arch> next[kN];
     Unroll(
-        [&](auto j_constant) ARROW_FORCE_INLINE_LAMBDA {
+        [&](auto j_constant) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
           constexpr int j = decltype(j_constant)::value;
           next[2 * j] = xsimd::zip_lo(tile[j], tile[j + kN / 2]);
           next[2 * j + 1] = xsimd::zip_hi(tile[j], tile[j + kN / 2]);
         },
         std::make_integer_sequence<int, kN / 2>{});
     TransposeSquare<Arch, 2 * kPass>(next);
-    Unroll([&](auto j_constant)
-               ARROW_FORCE_INLINE_LAMBDA { tile[j_constant] = next[j_constant]; },
-           std::make_integer_sequence<int, kN>{});
+    Unroll(
+        [&](auto j_constant)
+            ARROW_FASTLANES_FORCE_INLINE_LAMBDA { tile[j_constant] = next[j_constant]; },
+        std::make_integer_sequence<int, kN>{});
   }
 }
 
@@ -91,7 +92,7 @@ ARROW_FORCE_INLINE void StoreTile(Batch<Arch>* sums, uint32_t* out, int lane, in
   TransposeSquare<Arch>(sums);
   uint32_t* run = out + RunStart(lane) + step;
   Unroll(
-      [&](auto j_constant) ARROW_FORCE_INLINE_LAMBDA {
+      [&](auto j_constant) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
         StoreBatch<Arch>(sums[j_constant], run + 64 * j_constant);
       },
       std::make_integer_sequence<int, kN>{});
@@ -114,7 +115,7 @@ void PrefixSumAndUntranspose(uint32_t* ARROW_RESTRICT grid,
       for (int step = 0; step < kRows; step += kN) {
         BatchType sums[kN];
         Unroll(
-            [&](auto i) ARROW_FORCE_INLINE_LAMBDA {
+            [&](auto i) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
               acc += LoadBatch<Arch>(grid + ChainRow(step + i) * kLanes + lane);
               sums[i] = acc;
             },
@@ -138,7 +139,7 @@ void FusedDecode(const uint8_t* ARROW_RESTRICT packed, uint32_t frame,
       uint32_t acc[kGroup];
       std::memcpy(acc, bases + first, sizeof(acc));
       Unroll(
-          [&](auto step_constant) ARROW_FORCE_INLINE_LAMBDA {
+          [&](auto step_constant) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
             constexpr int kStep = decltype(step_constant)::value;
             for (int j = 0; j < kGroup; ++j) {
               acc[j] +=
@@ -158,20 +159,20 @@ void FusedDecode(const uint8_t* ARROW_RESTRICT packed, uint32_t frame,
     for (int first = 0; first < kLanes; first += kN * kGroups) {
       BatchType acc[kGroups];
       Unroll(
-          [&](auto g) ARROW_FORCE_INLINE_LAMBDA {
+          [&](auto g) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
             acc[g] = LoadBatch<Arch>(bases + first + kN * g);
           },
           std::make_integer_sequence<int, kGroups>{});
       Unroll(
-          [&](auto tile_constant) ARROW_FORCE_INLINE_LAMBDA {
+          [&](auto tile_constant) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
             constexpr int kStep = decltype(tile_constant)::value * kN;
             BatchType sums[kGroups][kN];
             Unroll(
-                [&](auto i_constant) ARROW_FORCE_INLINE_LAMBDA {
+                [&](auto i_constant) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
                   constexpr int i = decltype(i_constant)::value;
                   constexpr int kRow = ChainRow(kStep + i);
                   Unroll(
-                      [&](auto g) ARROW_FORCE_INLINE_LAMBDA {
+                      [&](auto g) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
                         acc[g] +=
                             ExtractRow<kBitWidth, kRow, Arch>(packed, first + kN * g) +
                             frames;
@@ -181,7 +182,7 @@ void FusedDecode(const uint8_t* ARROW_RESTRICT packed, uint32_t frame,
                 },
                 std::make_integer_sequence<int, kN>{});
             Unroll(
-                [&](auto g) ARROW_FORCE_INLINE_LAMBDA {
+                [&](auto g) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
                   StoreTile<Arch>(sums[g], out, first + kN * g, kStep);
                 },
                 std::make_integer_sequence<int, kGroups>{});

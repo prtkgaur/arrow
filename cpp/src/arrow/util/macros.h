@@ -76,8 +76,6 @@
 #  define ARROW_NORETURN __attribute__((noreturn))
 #  define ARROW_NOINLINE __attribute__((noinline))
 #  define ARROW_FORCE_INLINE __attribute__((always_inline)) inline
-// Placed between a lambda's parameter list and its body.
-#  define ARROW_FORCE_INLINE_LAMBDA __attribute__((always_inline))
 #  define ARROW_PREDICT_FALSE(x) (__builtin_expect(!!(x), 0))
 #  define ARROW_PREDICT_TRUE(x) (__builtin_expect(!!(x), 1))
 #  define ARROW_RESTRICT __restrict
@@ -104,7 +102,6 @@
 #  define ARROW_NORETURN __declspec(noreturn)
 #  define ARROW_NOINLINE __declspec(noinline)
 #  define ARROW_FORCE_INLINE __forceinline
-#  define ARROW_FORCE_INLINE_LAMBDA
 #  define ARROW_PREDICT_FALSE(x) (x)
 #  define ARROW_PREDICT_TRUE(x) (x)
 #  define ARROW_RESTRICT __restrict
@@ -113,7 +110,6 @@
 #  define ARROW_NORETURN
 #  define ARROW_NOINLINE
 #  define ARROW_FORCE_INLINE
-#  define ARROW_FORCE_INLINE_LAMBDA
 #  define ARROW_PREDICT_FALSE(x) (x)
 #  define ARROW_PREDICT_TRUE(x) (x)
 #  define ARROW_RESTRICT

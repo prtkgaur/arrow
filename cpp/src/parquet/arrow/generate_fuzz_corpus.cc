@@ -617,9 +617,8 @@ Status DoMain(const std::string& out_dir) {
         RETURN_NOT_OK(write_sample(table, WriteConfig{config_name, w_props, a_props}));
         if (encoding == Encoding::PFOR) {
           auto fastlanes_builder = MakePropertiesBuilder();
-          fastlanes_builder.disable_dictionary()
-              ->encoding(encoding)
-              ->pfor_options(PforOptions{PforDeltaMode::kFastLanes});
+          fastlanes_builder.disable_dictionary()->encoding(encoding)->pfor_options(
+              PforOptions{PforDeltaMode::kFastLanes});
           RETURN_NOT_OK(
               write_sample(table, WriteConfig{config_name + "_FASTLANES",
                                               fastlanes_builder.build(), a_props}));

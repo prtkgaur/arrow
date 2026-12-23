@@ -40,6 +40,13 @@
 #include "arrow/util/fastlanes/fastlanes_order_internal.h"
 #include "arrow/util/macros.h"
 
+// Placed between a lambda's parameter list and its body.
+#if defined(__GNUC__)
+#  define ARROW_FASTLANES_FORCE_INLINE_LAMBDA __attribute__((always_inline))
+#else
+#  define ARROW_FASTLANES_FORCE_INLINE_LAMBDA
+#endif
+
 namespace arrow::util::fastlanes {
 
 /// \brief The low `bits` bits set, or every bit when `bits` is 32.
@@ -185,10 +192,10 @@ void UnpackBlock(const uint8_t* ARROW_RESTRICT packed, uint32_t* ARROW_RESTRICT 
     constexpr int kN = static_cast<int>(BatchType::size);
     const BatchType frames(frame);
     Unroll(
-        [&](auto row_constant) ARROW_FORCE_INLINE_LAMBDA {
+        [&](auto row_constant) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
           constexpr int kRow = decltype(row_constant)::value;
           Unroll(
-              [&](auto group_constant) ARROW_FORCE_INLINE_LAMBDA {
+              [&](auto group_constant) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
                 constexpr int kLane = decltype(group_constant)::value * kN;
                 auto v = ExtractRow<kBitWidth, kRow, Arch>(packed, kLane);
                 if constexpr (kHasFrame) v += frames;
