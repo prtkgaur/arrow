@@ -75,6 +75,12 @@ rm -rf ${CORPUS_DIR}
 ${OUT}/parquet-generate-encoding-fuzz-corpus ${CORPUS_DIR}
 ${ARROW_CPP}/build-support/fuzzing/pack_corpus.py ${CORPUS_DIR} ${OUT}/parquet-encoding-fuzz_seed_corpus.zip
 
+# Parquet OnPair page fuzzer
+
+rm -rf ${CORPUS_DIR}
+${OUT}/parquet-onpair-generate-fuzz-corpus ${CORPUS_DIR}
+${ARROW_CPP}/build-support/fuzzing/pack_corpus.py ${CORPUS_DIR} ${OUT}/parquet-onpair-page-fuzz_seed_corpus.zip
+
 # CSV
 
 rm -rf ${PANDAS_DIR}

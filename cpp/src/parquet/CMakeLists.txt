@@ -473,40 +473,17 @@ endif()
 # Those tests need to use static linking as they access thrift-generated
 # symbols which are not exported by parquet.dll on Windows (PARQUET-1420).
 add_parquet_test(file_deserialize_test SOURCES file_deserialize_test.cc)
-add_parquet_test(onpair-test SOURCES onpair/onpair_parquet_test.cc)
+add_parquet_test(onpair-test
+                 SOURCES
+                 onpair/onpair_codec_test.cc
+                 onpair/onpair_page_test.cc
+                 onpair/onpair_parquet_test.cc
+                 DEFINITIONS
+                 ONPAIR_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/onpair/fixtures")
 add_parquet_test(schema_test)
 
-# OnPair is an evaluation codec rather than a Parquet encoding. Keep its
-# implementation and standalone checks out of the installed Parquet library,
-# while ensuring that the maintained evaluation code is built by CI.
-if(ARROW_BUILD_TESTS OR ARROW_BUILD_BENCHMARKS OR ARROW_FUZZING)
-  add_library(parquet_onpair_experimental STATIC onpair/onpair.cc onpair/onpair_page.cc)
-  target_include_directories(parquet_onpair_experimental
-                             PUBLIC ${CMAKE_SOURCE_DIR}/src)
-endif()
-
 if(ARROW_BUILD_TESTS)
-  add_executable(parquet-onpair-compress-auto-test onpair/compress_auto_test.cc)
-  add_executable(parquet-onpair-narrow-budget-test onpair/narrow_budget_test.cc)
-  add_executable(parquet-onpair-onpair-test onpair/onpair_test_standalone.cc)
-  add_executable(parquet-onpair-page-test onpair/onpair_page_test.cc)
-
-  set(PARQUET_ONPAIR_TEST_TARGETS
-      parquet-onpair-compress-auto-test
-      parquet-onpair-narrow-budget-test
-      parquet-onpair-onpair-test
-      parquet-onpair-page-test)
-  foreach(_onpair_target ${PARQUET_ONPAIR_TEST_TARGETS})
-    target_link_libraries(${_onpair_target} PRIVATE parquet_onpair_experimental)
-    add_test(NAME ${_onpair_target} COMMAND ${_onpair_target})
-    set_tests_properties(${_onpair_target} PROPERTIES LABELS parquet-tests)
-  endforeach()
-  target_compile_definitions(
-    parquet-onpair-page-test
-    PRIVATE ONPAIR_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/onpair/fixtures")
-  add_dependencies(parquet-tests ${PARQUET_ONPAIR_TEST_TARGETS})
-
-  # A second reader, written from the format document alone, decodes the same fixtures.
+  # A second reader of the OnPair fixtures, written from OnPairFormat.md alone.
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(NAME parquet-onpair-reference-decoder
@@ -517,10 +494,16 @@ if(ARROW_BUILD_TESTS)
   endif()
 endif()
 
-if(ARROW_FUZZING)
-  set(LINK_LIBS parquet_onpair_experimental)
-  add_fuzz_target(onpair/onpair_page_fuzz PREFIX parquet)
+if(ARROW_BUILD_FUZZING_UTILITIES)
+  add_executable(parquet-onpair-generate-fuzz-corpus onpair/generate_fuzz_corpus.cc)
+  if(ARROW_BUILD_STATIC)
+    target_link_libraries(parquet-onpair-generate-fuzz-corpus parquet_static)
+  else()
+    target_link_libraries(parquet-onpair-generate-fuzz-corpus parquet_shared)
+  endif()
 endif()
+
+add_parquet_fuzz_target(onpair/onpair_page_fuzz PREFIX parquet)
 
 if(ARROW_BUILD_BENCHMARKS AND TARGET LZ4::lz4 AND ARROW_ZSTD_LIBZSTD)
   if(ARROW_BUILD_SHARED)

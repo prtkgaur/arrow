@@ -288,8 +288,6 @@ TEST(OnPair, EmptyAndAllNullColumns) {
   }
 }
 
-// Values OnPair cannot store smaller than PLAIN are written as PLAIN pages, with no
-// dictionary page.
 TEST(OnPair, FallsBackToPlainOnRandomBytes) {
   auto table = OneColumn(RandomBytes(5000));
   auto file = Write(*table, OnPairProperties(ParquetDataPageVersion::V1,
@@ -331,7 +329,6 @@ TEST(OnPair, ReadAsArrowDictionary) {
   EXPECT_EQ(Values(*table->column(0)), Values(*read->column(0)));
 }
 
-// Sets the OnPair hold limit for one test.
 class HoldLimit {
  public:
   explicit HoldLimit(int64_t bytes) : saved_(OnPairHoldLimit()) {

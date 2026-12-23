@@ -22,7 +22,7 @@
 // locator checked, its first, middle and last values read alone and the page decoded
 // whole; a malformed input must throw std::invalid_argument and nothing else.
 //
-// Seeds: fixtures/ in this layout, written by onpair_page_test --write-fuzz-seeds.
+// Seeds: parquet-onpair-generate-fuzz-corpus writes the test chunks in this layout.
 
 #include <cstddef>
 #include <cstdint>
