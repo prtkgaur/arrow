@@ -100,6 +100,7 @@
 #include "parquet/encoding.h"
 #include "parquet/onpair/bench_common.h"
 #include "parquet/onpair/onpair.h"
+#include "parquet/onpair/onpair_internal.h"
 #include "parquet/onpair/onpair_page.h"
 #include "parquet/schema.h"
 #include "parquet/types.h"
@@ -128,8 +129,6 @@ constexpr size_t kLookupRows = 20000;
 constexpr size_t kLookupBatch = 64;
 constexpr size_t kCheckedLookups = 1000;
 constexpr double kSelectFractions[] = {0.0001, 0.001, 0.01, 0.1};
-
-// --- Pages and bit-packed side arrays ----------------------------------------
 
 // Row ranges shared by every codec: page p holds rows [first[p], first[p + 1]).
 struct Pages {
@@ -232,8 +231,6 @@ void ForEachPageRun(const Pages& pages, const uint32_t* rows, size_t n, Fn fn) {
     i = j;
   }
 }
-
-// --- Codecs -------------------------------------------------------------------
 
 class PagedCodec {
  public:
@@ -523,8 +520,8 @@ class FsstCodec : public PagedCodec {
   fsst_decoder_t decoder_;
 };
 
-// OnPair with one dictionary per column chunk, stored as the token bytes plus a
-// bit-packed offset per token. Pages hold the bit-packed codes, a code count per row,
+// OnPair with one dictionary per column chunk, stored as the dictionary page of
+// OnPairFormat.md. Pages hold the bit-packed codes, a code count per row,
 // and the row index. `auto_budget` trains the budgets of BudgetSearchOptions and keeps
 // the one CompressAuto selects; otherwise the column trains at `cfg` alone.
 class OnPairCodec : public PagedCodec {
@@ -715,8 +712,6 @@ class OnPairCodec : public PagedCodec {
   op::StridedDictionary view_;
 };
 
-// --- Measurement -----------------------------------------------------------------
-
 double Seconds(Clock::time_point t0) {
   return std::chrono::duration<double>(Clock::now() - t0).count();
 }
@@ -798,8 +793,8 @@ void MeasureCodec(const Corpus& c, const Pages& pages, const Factory& make,
                                     asm volatile("" ::"r"(w) : "memory");
                                   }));
 
-  // The first kCheckedLookups lookup rows, checked, before any is timed. Not all of
-  // them: on a zstd page each read costs a millisecond.
+  // Only the first kCheckedLookups lookup rows are checked, because a read from a
+  // zstd page decompresses the whole page.
   {
     const std::vector<uint32_t> checked(lookups.begin(),
                                         lookups.begin() + kCheckedLookups);

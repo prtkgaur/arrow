@@ -34,14 +34,11 @@
 #include <lz4.h>
 #include <zstd.h>
 
-#include "parquet/onpair/onpair_internal.h"
-
 namespace bench {
 
 using Clock = std::chrono::steady_clock;
 
 constexpr int kEncodeIters = 3;
-constexpr int kDecodeIters = 10;
 
 inline double Mib(size_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); }
 
@@ -59,24 +56,6 @@ struct Corpus {
   std::vector<uint32_t> offsets;
   size_t n_rows() const { return offsets.size() - 1; }
   size_t raw_bytes() const { return bytes.size(); }
-  size_t max_row_len() const {
-    size_t m = 0;
-    for (size_t i = 0; i < n_rows(); ++i)
-      m = std::max<size_t>(m, offsets[i + 1] - offsets[i]);
-    return m;
-  }
-  // Realistic per-row row-length side array (delta offsets), bit-packed at the
-  // width of the longest row. Charged to every value-preserving codec (FSST,
-  // zstd, lz4, OnPair) so the row boundaries are accounted the way a real
-  // columnar format stores them - not as raw (n+1) u32.
-  //
-  // This is not charged to Parquet's byte-array encodings: PLAIN and the DELTA_*
-  // family embed their lengths in the encoded payload, so adding this on top
-  // would count row boundaries twice.
-  size_t len_array_bytes() const {
-    return BitPackedBytes(
-        n_rows(), std::max<size_t>(1, parquet::onpair::internal::BitsFor(max_row_len())));
-  }
 };
 
 // Read a corpus into packed form. A .txt file holds one row per line. A .bin file holds
@@ -112,15 +91,7 @@ inline Corpus ReadCorpus(const std::filesystem::path& path) {
   return c;
 }
 
-struct Measured {
-  std::string label;
-  size_t compressed_bytes = 0;
-  double encode_mibs = 0;
-  double decode_mibs = 0;
-};
-
-// TPC-H columns train with a 0.2 sample fraction; the URL corpus with 0.5
-// (matching the Rust harness).
+// TPC-H columns train with a 0.2 sample fraction; the URL corpus with 0.5.
 inline double SampleFractionFor(const std::string& name) {
   return name.rfind("tpch_", 0) == 0 ? 0.2 : 0.5;
 }
@@ -186,8 +157,7 @@ inline std::vector<uint8_t> GenericCompress(const uint8_t* src, size_t n, Generi
   return out;
 }
 
-// `raw_size` is the payload's uncompressed length, which a real page header
-// carries, so knowing it here is not cheating.
+// `raw_size` is the payload's uncompressed length, which a page header carries.
 inline void GenericDecompress(const uint8_t* src, size_t csize, uint8_t* dst,
                               size_t raw_size, Generic g) {
   if (g == Generic::kNone) {

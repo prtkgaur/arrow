@@ -27,8 +27,12 @@
 // writer's 1 MiB dictionary page as by default,
 //
 //   Write/<corpus>/<encoding>   bytes_per_second of raw values; counters ratio,
-//                               file_bytes and, for ONPAIR, onpair_tokens
-//   Read/<corpus>/<encoding>    bytes_per_second of raw values decoded into Arrow
+//                               file_bytes and, for ONPAIR, onpair_tokens and
+//                               wrote_onpair, 0 if the writer fell back to PLAIN
+//   Read/<corpus>/<encoding>    bytes_per_second of raw values decoded into Arrow,
+//                               opening the file and parsing its footer each time
+//   ReadOpened/<corpus>/<encoding>
+//                               the same from a reader opened once
 //   Decode/<corpus>/<encoding>  bytes_per_second of raw values the typed column reader
 //                               hands back as byte views: decompression and decoding,
 //                               without page-to-Arrow building
@@ -127,6 +131,13 @@ Column Load(const std::string& path) {
   return {c.name, data->size(), arrow::Table::Make(schema, {values})};
 }
 
+// The OnPair code widths are a process-wide setting, so every write sets them first.
+void SetOnPairWidths(const Setting& s) {
+  parquet::SetOnPairWidthsForTesting(
+      s.all_widths ? std::vector<uint8_t>{8, 9, 10, 11, 12, 13, 14, 15, 16}
+                   : std::vector<uint8_t>{});
+}
+
 std::shared_ptr<arrow::Buffer> Write(const Column& col, const Setting& s) {
   parquet::WriterProperties::Builder builder;
   if (s.dictionary) {
@@ -143,9 +154,6 @@ std::shared_ptr<arrow::Buffer> Write(const Column& col, const Setting& s) {
                    ->compression(s.codec)
                    ->max_row_group_length(col.table->num_rows())
                    ->build();
-  parquet::SetOnPairWidthsForTesting(
-      s.all_widths ? std::vector<uint8_t>{8, 9, 10, 11, 12, 13, 14, 15, 16}
-                   : std::vector<uint8_t>{});
   auto sink = parquet::CreateOutputStream();
   PARQUET_THROW_NOT_OK(parquet::arrow::WriteTable(
       *col.table, arrow::default_memory_pool(), sink, col.table->num_rows(), props));
@@ -246,6 +254,7 @@ void Register(std::shared_ptr<Column> col) {
   for (const Setting& s : kSettings) {
     if (!parquet::IsCodecSupported(s.codec)) continue;
     // Write once up front to check the round trip and record the file size.
+    SetOnPairWidths(s);
     auto file = std::make_shared<std::shared_ptr<arrow::Buffer>>(Write(*col, s));
     if (!Read(*file)->column(0)->Equals(*col->table->column(0))) {
       std::fprintf(stderr, "%s %s: the file does not read back\n", col->name.c_str(),
@@ -287,6 +296,7 @@ void Register(std::shared_ptr<Column> col) {
     benchmark::RegisterBenchmark(
         ("Write/" + col->name + "/" + s.name).c_str(),
         [col, s, ratio, file_bytes, tokens, used_encoding](benchmark::State& state) {
+          SetOnPairWidths(s);
           for (auto _ : state) benchmark::DoNotOptimize(Write(*col, s));
           state.SetBytesProcessed(state.iterations() * col->raw_bytes);
           state.SetItemsProcessed(state.iterations() * col->table->num_rows());
@@ -311,7 +321,6 @@ void Register(std::shared_ptr<Column> col) {
               benchmark::Counter(static_cast<double>(MinorFaults() - faults),
                                  benchmark::Counter::kAvgIterations);
         });
-    // The read without opening the file and parsing its footer each time.
     benchmark::RegisterBenchmark(
         ("ReadOpened/" + col->name + "/" + s.name).c_str(),
         [col, file](benchmark::State& state) {
