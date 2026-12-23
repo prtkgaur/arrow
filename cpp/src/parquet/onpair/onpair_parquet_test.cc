@@ -178,15 +178,15 @@ std::shared_ptr<::arrow::Buffer> Write(const Table& table,
   return buffer;
 }
 
-std::shared_ptr<Table> Read(const std::shared_ptr<::arrow::Buffer>& file,
-                            const ArrowReaderProperties& props = {}) {
+std::shared_ptr<Table> Read(
+    const std::shared_ptr<::arrow::Buffer>& file,
+    const ArrowReaderProperties& props = default_arrow_reader_properties()) {
   ::parquet::arrow::FileReaderBuilder builder;
   PARQUET_THROW_NOT_OK(builder.Open(std::make_shared<::arrow::io::BufferReader>(file)));
   builder.properties(props);
   std::unique_ptr<::parquet::arrow::FileReader> reader;
   PARQUET_THROW_NOT_OK(builder.Build(&reader));
-  std::shared_ptr<Table> out;
-  PARQUET_THROW_NOT_OK(reader->ReadTable(&out));
+  PARQUET_ASSIGN_OR_THROW(auto out, reader->ReadTable());
   return out;
 }
 
