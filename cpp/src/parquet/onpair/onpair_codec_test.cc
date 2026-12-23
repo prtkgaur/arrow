@@ -24,12 +24,12 @@
 #include <memory>
 #include <random>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "parquet/exception.h"
 #include "parquet/onpair/onpair.h"
 #include "parquet/onpair/test_util.h"
 
@@ -206,7 +206,7 @@ TEST(OnPairCompress, RejectsBudgetBelowEightBits) {
   const Rows rows({"ab"});
   Config config;
   config.max_dict_bits = 7;
-  EXPECT_THROW(test::Compress(rows, config), std::invalid_argument);
+  EXPECT_THROW(test::Compress(rows, config), ParquetException);
 }
 
 TEST(OnPairCompress, RejectsOffsetsPastTheBytes) {
@@ -215,13 +215,13 @@ TEST(OnPairCompress, RejectsOffsetsPastTheBytes) {
   Config config;
   config.max_dict_bits = 9;
   EXPECT_THROW(Compress(bytes.data(), bytes.size(), offsets.data(), 1, config),
-               std::invalid_argument);
+               ParquetException);
 }
 
 TEST(OnPairCompress, RejectsZeroTrainingByteLimit) {
   Config config = Config::Dict16();
   config.max_training_bytes = 0;
-  EXPECT_THROW(test::Compress(Rows(SyntheticUrls(20000)), config), std::invalid_argument);
+  EXPECT_THROW(test::Compress(Rows(SyntheticUrls(20000)), config), ParquetException);
 }
 
 TEST(OnPairCompress, TrainingByteLimitTrainsFewerTokens) {
@@ -358,7 +358,7 @@ TEST(OnPairCompressAuto, RejectsEmptyOrOutOfRangeBudgets) {
        {std::vector<uint8_t>{}, std::vector<uint8_t>{7}, std::vector<uint8_t>{12, 17}}) {
     BudgetSearchOptions options;
     options.budgets = budgets;
-    EXPECT_THROW(test::CompressAuto(rows, options), std::invalid_argument)
+    EXPECT_THROW(test::CompressAuto(rows, options), ParquetException)
         << budgets.size() << " budgets";
   }
 }
@@ -477,7 +477,7 @@ TEST_F(OnPairDecodeTest, RejectsTruncatedPackedCodes) {
   std::vector<uint8_t> out(DecodedLen(col_) + kDecodePadding);
   EXPECT_THROW(DecompressPacked(col_.dict, packed_.data(), 1, col_.codes.size(), width_,
                                 out.data(), out.size()),
-               std::invalid_argument);
+               ParquetException);
 }
 
 TEST_F(OnPairDecodeTest, RejectsOutputSmallerThanTheDecodedBytes) {
@@ -485,15 +485,15 @@ TEST_F(OnPairDecodeTest, RejectsOutputSmallerThanTheDecodedBytes) {
   EXPECT_THROW(
       DecompressPacked(col_.dict, packed_.data(), packed_.size(), col_.codes.size(),
                        width_, out.data(), DecodedLen(col_) - 1),
-      std::invalid_argument);
+      ParquetException);
   EXPECT_THROW(DecompressPacked(view_, packed_.data(), packed_.size(), col_.codes.size(),
                                 width_, out.data(), DecodedLen(col_) - 1),
-               std::invalid_argument);
+               ParquetException);
 }
 
 TEST_F(OnPairDecodeTest, DecompressIntoRequiresDecodePadding) {
   std::vector<uint8_t> out(DecodedLen(col_) + kDecodePadding);
-  EXPECT_THROW(DecompressInto(col_, out.data(), out.size() - 1), std::invalid_argument);
+  EXPECT_THROW(DecompressInto(col_, out.data(), out.size() - 1), ParquetException);
 }
 
 // Through the view, the decode loop checks the output as it writes rather than
@@ -511,7 +511,7 @@ TEST_F(OnPairDecodeTest, RangeRejectsCodesPastTheStream) {
   // Eight codes past the end is past the stream's four bytes of read padding too.
   EXPECT_THROW(DecompressPackedRange(view_, packed_.data(), packed_.size(), 8,
                                      col_.codes.size(), width_, out.data(), out.size()),
-               std::invalid_argument);
+               ParquetException);
 }
 
 TEST_F(OnPairDecodeTest, RangeRejectsOutputBelowMaximalTokens) {
@@ -519,7 +519,7 @@ TEST_F(OnPairDecodeTest, RangeRejectsOutputBelowMaximalTokens) {
   EXPECT_THROW(
       DecompressPackedRange(view_, packed_.data(), packed_.size(), 0, col_.codes.size(),
                             width_, out.data(), out.size() - 1),
-      std::invalid_argument);
+      ParquetException);
 }
 
 TEST_F(OnPairDecodeTest, RejectsCodeOutsideTheDictionary) {
@@ -529,13 +529,13 @@ TEST_F(OnPairDecodeTest, RejectsCodeOutsideTheDictionary) {
   std::vector<uint8_t> out(kMaxTokenSize + kDecodePadding);
   EXPECT_THROW(DecompressPackedRange(view_, bad.data(), bad.size(), 0, 1, 16, out.data(),
                                      out.size()),
-               std::invalid_argument);
+               ParquetException);
   EXPECT_THROW(
       DecompressPacked(view_, bad.data(), bad.size(), 1, 16, out.data(), out.size()),
-      std::invalid_argument);
+      ParquetException);
   EXPECT_THROW(
       DecompressPacked(col_.dict, bad.data(), bad.size(), 1, 16, out.data(), out.size()),
-      std::invalid_argument);
+      ParquetException);
 }
 
 // Three tokens take 2-bit codes, so the code 3 fits the width but names no token. The
@@ -572,10 +572,10 @@ TEST_P(OnPairPartialWidthCodeTest, RejectsCodePastTheLastToken) {
   std::vector<uint8_t> out(64 + kDecodePadding);
   EXPECT_THROW(DecompressPacked(view_, packed.data(), packed.size(), codes.size(), 2,
                                 out.data(), out.size()),
-               std::invalid_argument);
+               ParquetException);
   EXPECT_THROW(DecompressPacked(dict_, packed.data(), packed.size(), codes.size(), 2,
                                 out.data(), out.size()),
-               std::invalid_argument);
+               ParquetException);
 }
 
 INSTANTIATE_TEST_SUITE_P(Positions, OnPairPartialWidthCodeTest,
@@ -617,7 +617,7 @@ TEST_P(OnPairTightOutputTest, DecodesOrRejectsEveryCapacity) {
       try {
         got =
             DecompressPacked(view, packed.data(), packed.size(), n, bits, out.get(), cap);
-      } catch (const std::invalid_argument&) {
+      } catch (const ParquetException&) {
         threw = true;
       }
       if (!threw) {
@@ -671,7 +671,7 @@ TEST(OnPairDictionaryTokenizer, RejectsByteMissingFromTheDictionary) {
   std::vector<uint32_t> row_offsets;
   EXPECT_THROW(tokenizer.Tokenize(tail.bytes.data(), tail.bytes.size(),
                                   tail.offsets.data(), tail.size(), &codes, &row_offsets),
-               std::invalid_argument);
+               ParquetException);
 }
 
 }  // namespace

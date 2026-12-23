@@ -20,7 +20,7 @@
 // the page. Each is copied into a heap block of exactly its size, so a read past
 // either is caught by AddressSanitizer. The dictionary is parsed, the page's row
 // locator checked, its first, middle and last values read alone and the page decoded
-// whole; a malformed input must throw std::invalid_argument and nothing else.
+// whole; a malformed input must throw ParquetException and nothing else.
 //
 // Seeds: parquet-onpair-generate-fuzz-corpus writes the test chunks in this layout.
 
@@ -28,9 +28,9 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <stdexcept>
 #include <vector>
 
+#include "parquet/exception.h"
 #include "parquet/onpair/onpair.h"
 #include "parquet/onpair/onpair_page.h"
 
@@ -68,7 +68,7 @@ void Run(const uint8_t* data, size_t size) {
     if (r >= v.num_rows) continue;
     try {
       op::DecodeRow(view, v, static_cast<size_t>(r), row.data(), row.size());
-    } catch (const std::invalid_argument&) {
+    } catch (const parquet::ParquetException&) {
     }
   }
   std::vector<uint8_t> out(static_cast<size_t>(v.decoded_bytes) + op::kDecodePadding);
@@ -81,7 +81,7 @@ void Run(const uint8_t* data, size_t size) {
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   try {
     Run(data, size);
-  } catch (const std::invalid_argument&) {
+  } catch (const parquet::ParquetException&) {
   }
   return 0;
 }

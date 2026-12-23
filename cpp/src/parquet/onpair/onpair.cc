@@ -24,11 +24,11 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
-#include <stdexcept>
 #include <utility>
 
 #include "arrow/util/endian.h"
 #include "arrow/util/macros.h"
+#include "parquet/exception.h"
 #include "parquet/onpair/onpair_internal.h"
 #include "parquet/onpair/onpair_page.h"
 
@@ -54,31 +54,31 @@ constexpr size_t kPromoteThreshold = 128;
 
 void ValidateConfig(const Config& cfg) {
   if (cfg.max_dict_bits < 8 || cfg.max_dict_bits > 16) {
-    throw std::invalid_argument("OnPair dictionary width must be between 8 and 16 bits");
+    throw ParquetException("OnPair dictionary width must be between 8 and 16 bits");
   }
   if (!std::isfinite(cfg.threshold_fraction) || cfg.threshold_fraction <= 0.0 ||
       cfg.threshold_fraction > 1.0) {
-    throw std::invalid_argument("OnPair threshold fraction must be in (0, 1]");
+    throw ParquetException("OnPair threshold fraction must be in (0, 1]");
   }
   if (cfg.max_training_bytes == 0) {
-    throw std::invalid_argument("OnPair training needs a positive byte budget");
+    throw ParquetException("OnPair training needs a positive byte budget");
   }
 }
 
 void ValidateRows(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
                   size_t num_rows) {
   if (offsets == nullptr) {
-    throw std::invalid_argument("OnPair offsets must not be null");
+    throw ParquetException("OnPair offsets must not be null");
   }
   if (bytes == nullptr && bytes_len != 0) {
-    throw std::invalid_argument("OnPair bytes must not be null");
+    throw ParquetException("OnPair bytes must not be null");
   }
   if (offsets[0] != 0 || offsets[num_rows] > bytes_len) {
-    throw std::invalid_argument("OnPair offsets are outside the input buffer");
+    throw ParquetException("OnPair offsets are outside the input buffer");
   }
   for (size_t i = 0; i < num_rows; ++i) {
     if (offsets[i] > offsets[i + 1]) {
-      throw std::invalid_argument("OnPair offsets must be nondecreasing");
+      throw ParquetException("OnPair offsets must be nondecreasing");
     }
   }
 }
@@ -86,13 +86,13 @@ void ValidateRows(const uint8_t* bytes, size_t bytes_len, const uint32_t* offset
 void ValidateDictionary(const CompactDictionary& dict) {
   if (dict.offsets.empty() || dict.offsets.front() != 0 ||
       dict.offsets.back() > dict.bytes.size()) {
-    throw std::invalid_argument("Invalid OnPair dictionary offsets");
+    throw ParquetException("Invalid OnPair dictionary offsets");
   }
   size_t actual_max = 0;
   for (size_t i = 0; i + 1 < dict.offsets.size(); ++i) {
     if (dict.offsets[i] >= dict.offsets[i + 1] ||
         dict.offsets[i + 1] - dict.offsets[i] > kMaxTokenSize) {
-      throw std::invalid_argument(
+      throw ParquetException(
           "OnPair dictionary tokens must contain between 1 and 16 bytes");
     }
     actual_max = std::max<size_t>(actual_max, dict.offsets[i + 1] - dict.offsets[i]);
@@ -100,7 +100,7 @@ void ValidateDictionary(const CompactDictionary& dict) {
   if (dict.num_tokens() > 65536 || dict.max_token_len < actual_max ||
       dict.max_token_len > kMaxTokenSize ||
       dict.bytes.size() - dict.offsets.back() < kMaxTokenSize) {
-    throw std::invalid_argument("Invalid OnPair dictionary metadata or padding");
+    throw ParquetException("Invalid OnPair dictionary metadata or padding");
   }
 }
 
@@ -108,32 +108,32 @@ void ValidateCodes(const CompactDictionary& dict, const uint16_t* codes, size_t 
   ValidateDictionary(dict);
   for (size_t i = 0; i < count; ++i) {
     if (codes[i] >= dict.num_tokens()) {
-      throw std::invalid_argument("OnPair code is outside the dictionary");
+      throw ParquetException("OnPair code is outside the dictionary");
     }
   }
 }
 
 void ValidatePackedArguments(size_t num_tokens, size_t bits) {
   if (bits == 0 || bits > 16 || bits < CodeWidth(num_tokens)) {
-    throw std::invalid_argument("Invalid OnPair packed code width");
+    throw ParquetException("Invalid OnPair packed code width");
   }
 }
 
 size_t RequiredPackedSize(size_t count, size_t bits) {
   if (count == 0) return 0;
   if (count - 1 > std::numeric_limits<size_t>::max() / bits) {
-    throw std::invalid_argument("OnPair packed stream is too large");
+    throw ParquetException("OnPair packed stream is too large");
   }
   const size_t last_byte = ((count - 1) * bits) / 8;
   if (last_byte > std::numeric_limits<size_t>::max() - sizeof(uint32_t)) {
-    throw std::invalid_argument("OnPair packed stream is too large");
+    throw ParquetException("OnPair packed stream is too large");
   }
   return last_byte + sizeof(uint32_t);
 }
 
 size_t RequiredOutputSize(size_t decoded_size) {
   if (decoded_size > std::numeric_limits<size_t>::max() - kDecodePadding) {
-    throw std::invalid_argument("OnPair decoded output is too large");
+    throw ParquetException("OnPair decoded output is too large");
   }
   return decoded_size == 0 ? 0 : decoded_size + kDecodePadding;
 }
@@ -932,7 +932,7 @@ void DictionaryTokenizer::Tokenize(const uint8_t* bytes, size_t bytes_len,
   ValidateRows(bytes, bytes_len, offsets, num_rows);
   for (size_t i = offsets[0]; i < offsets[num_rows]; ++i) {
     if (!impl_->has_literal[bytes[i]]) {
-      throw std::invalid_argument("OnPair dictionary has no token for an input byte");
+      throw ParquetException("OnPair dictionary has no token for an input byte");
     }
   }
   codes->clear();
@@ -948,7 +948,7 @@ size_t DecodedLen(const Column& col) {
   for (uint16_t c : col.codes) {
     const size_t length = col.dict.token_len(c);
     if (sum > std::numeric_limits<size_t>::max() - length) {
-      throw std::invalid_argument("OnPair decoded output is too large");
+      throw ParquetException("OnPair decoded output is too large");
     }
     sum += length;
   }
@@ -1027,7 +1027,7 @@ size_t DecompressInto(const Column& col, uint8_t* out, size_t out_capacity) {
   const size_t decoded_size = DecodedLen(col);
   if ((out == nullptr && decoded_size != 0) ||
       out_capacity < RequiredOutputSize(decoded_size)) {
-    throw std::invalid_argument("OnPair output buffer is too small");
+    throw ParquetException("OnPair output buffer is too small");
   }
   StridedDictionary view;
   view.Build(col.dict);
@@ -1044,7 +1044,7 @@ size_t DecompressInto(const Column& col, uint8_t* out, size_t out_capacity) {
 std::vector<uint8_t> PackValues(const uint32_t* vals, size_t n, size_t bits) {
   if (bits == 0 || bits > 25 || (vals == nullptr && n != 0) ||
       n > (std::numeric_limits<size_t>::max() - 7) / bits) {
-    throw std::invalid_argument("Invalid OnPair bit-packing arguments");
+    throw ParquetException("Invalid OnPair bit-packing arguments");
   }
   std::vector<uint8_t> out((n * bits + 7) / 8 + 4, 0);
   // Accumulate in a register and store each byte once it is complete, rather than
@@ -1053,7 +1053,7 @@ std::vector<uint8_t> PackValues(const uint32_t* vals, size_t n, size_t bits) {
   size_t pending_bits = 0, byte = 0;
   for (size_t i = 0; i < n; ++i) {
     if (vals[i] >= (uint32_t{1} << bits)) {
-      throw std::invalid_argument("OnPair value does not fit the packed width");
+      throw ParquetException("OnPair value does not fit the packed width");
     }
     pending |= static_cast<uint64_t>(vals[i]) << pending_bits;  // pending_bits < 8
     pending_bits += bits;
@@ -1162,7 +1162,7 @@ size_t DecompressStridedGroupBits(const StridedDictionary& dict, const uint8_t* 
     uint32_t code = (word >> (bitpos & 7)) & kMask;
     bitpos += kBits;
     if (cap - w < kMaxTokenSize)
-      throw std::invalid_argument("OnPair output buffer is too small");
+      throw ParquetException("OnPair output buffer is too small");
     emit(code);
   }
   *max_code = mc > *max_code ? mc : *max_code;
@@ -1214,7 +1214,7 @@ size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
     uint32_t code = (word >> (bitpos & 7)) & kMask;
     bitpos += kBits;
     if (cap - w < kMaxTokenSize)
-      throw std::invalid_argument("OnPair output buffer is too small");
+      throw ParquetException("OnPair output buffer is too small");
     emit(code);
   }
   *max_code = mc > *max_code ? mc : *max_code;
@@ -1225,42 +1225,42 @@ size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
 // Instantiates CALL for each width from 1 to 16, the widths ValidatePackedArguments
 // accepts. A dictionary of fewer than 256 tokens, from prune_absent_literals or
 // pruning, takes a width below 8.
-#define ONPAIR_DISPATCH_BITS(bits, CALL)                               \
-  switch (bits) {                                                      \
-    case 1:                                                            \
-      return CALL(1);                                                  \
-    case 2:                                                            \
-      return CALL(2);                                                  \
-    case 3:                                                            \
-      return CALL(3);                                                  \
-    case 4:                                                            \
-      return CALL(4);                                                  \
-    case 5:                                                            \
-      return CALL(5);                                                  \
-    case 6:                                                            \
-      return CALL(6);                                                  \
-    case 7:                                                            \
-      return CALL(7);                                                  \
-    case 8:                                                            \
-      return CALL(8);                                                  \
-    case 9:                                                            \
-      return CALL(9);                                                  \
-    case 10:                                                           \
-      return CALL(10);                                                 \
-    case 11:                                                           \
-      return CALL(11);                                                 \
-    case 12:                                                           \
-      return CALL(12);                                                 \
-    case 13:                                                           \
-      return CALL(13);                                                 \
-    case 14:                                                           \
-      return CALL(14);                                                 \
-    case 15:                                                           \
-      return CALL(15);                                                 \
-    case 16:                                                           \
-      return CALL(16);                                                 \
-    default:                                                           \
-      throw std::invalid_argument("Invalid OnPair packed code width"); \
+#define ONPAIR_DISPATCH_BITS(bits, CALL)                          \
+  switch (bits) {                                                 \
+    case 1:                                                       \
+      return CALL(1);                                             \
+    case 2:                                                       \
+      return CALL(2);                                             \
+    case 3:                                                       \
+      return CALL(3);                                             \
+    case 4:                                                       \
+      return CALL(4);                                             \
+    case 5:                                                       \
+      return CALL(5);                                             \
+    case 6:                                                       \
+      return CALL(6);                                             \
+    case 7:                                                       \
+      return CALL(7);                                             \
+    case 8:                                                       \
+      return CALL(8);                                             \
+    case 9:                                                       \
+      return CALL(9);                                             \
+    case 10:                                                      \
+      return CALL(10);                                            \
+    case 11:                                                      \
+      return CALL(11);                                            \
+    case 12:                                                      \
+      return CALL(12);                                            \
+    case 13:                                                      \
+      return CALL(13);                                            \
+    case 14:                                                      \
+      return CALL(14);                                            \
+    case 15:                                                      \
+      return CALL(15);                                            \
+    case 16:                                                      \
+      return CALL(16);                                            \
+    default:                                                      \
+      throw ParquetException("Invalid OnPair packed code width"); \
   }
 
 template <size_t kCopy, bool kRecord>
@@ -1314,10 +1314,10 @@ void CheckPackedStream(const uint8_t* packed, size_t packed_size, size_t ncodes,
                        bool scan_codes) {
   ValidatePackedArguments(num_tokens, bits);
   if (packed == nullptr && ncodes != 0) {
-    throw std::invalid_argument("OnPair packed input must not be null");
+    throw ParquetException("OnPair packed input must not be null");
   }
   if (packed_size < RequiredPackedSize(ncodes, bits)) {
-    throw std::invalid_argument("OnPair packed input is truncated");
+    throw ParquetException("OnPair packed input is truncated");
   }
   if (ncodes == 0) return;
   const uint32_t mask = (uint32_t{1} << bits) - 1;
@@ -1329,16 +1329,16 @@ void CheckPackedStream(const uint8_t* packed, size_t packed_size, size_t ncodes,
       max_code = std::max(max_code, (word >> (pos & 7)) & mask);
     }
     if (max_code >= num_tokens) {
-      throw std::invalid_argument("OnPair packed code is outside the dictionary");
+      throw ParquetException("OnPair packed code is outside the dictionary");
     }
   }
-  if (out == nullptr) throw std::invalid_argument("OnPair output buffer is too small");
+  if (out == nullptr) throw ParquetException("OnPair output buffer is too small");
 }
 
 void CheckView(const StridedDictionary& dict) {
   if ((dict.slots == nullptr && !dict.lens.empty()) ||
       dict.max_token_len > kMaxTokenSize) {
-    throw std::invalid_argument("Invalid OnPair strided dictionary");
+    throw ParquetException("Invalid OnPair strided dictionary");
   }
 }
 
@@ -1357,7 +1357,7 @@ size_t DecompressPackedImpl(const StridedDictionary& dict, const uint8_t* packed
   const size_t w = DecompressThroughView<kRecord>(dict, packed, ncodes, bits, out,
                                                   out_capacity, &max_code, before);
   if (ncodes != 0 && max_code >= dict.num_tokens()) {
-    throw std::invalid_argument("OnPair packed code is outside the dictionary");
+    throw ParquetException("OnPair packed code is outside the dictionary");
   }
   return w;
 }
@@ -1375,7 +1375,7 @@ size_t DecompressPackedRecording(const StridedDictionary& dict, const uint8_t* p
                                  size_t packed_size, size_t ncodes, size_t bits,
                                  uint8_t* out, size_t out_capacity, uint32_t* before) {
   if (before == nullptr && ncodes != 0) {
-    throw std::invalid_argument("OnPair code positions must not be null");
+    throw ParquetException("OnPair code positions must not be null");
   }
   return DecompressPackedImpl<true>(dict, packed, packed_size, ncodes, bits, out,
                                     out_capacity, before);
@@ -1396,7 +1396,7 @@ size_t DecompressRangeFixed(const StridedDictionary& dict, const uint8_t* packed
     const uint32_t code = (word >> (bitpos & 7)) & mask;
     bitpos += bits;
     if (code >= ntokens) {
-      throw std::invalid_argument("OnPair packed code is outside the dictionary");
+      throw ParquetException("OnPair packed code is outside the dictionary");
     }
     std::memcpy(out + w, slots + size_t{code} * StridedDictionary::kStride, kCopy);
     w += lens[code];
@@ -1414,12 +1414,12 @@ size_t DecompressPackedRange(const StridedDictionary& dict, const uint8_t* packe
   if (ncodes == 0) return 0;
   if (packed == nullptr || first_code > std::numeric_limits<size_t>::max() - ncodes ||
       packed_size < RequiredPackedSize(first_code + ncodes, bits)) {
-    throw std::invalid_argument("OnPair packed input is truncated");
+    throw ParquetException("OnPair packed input is truncated");
   }
   if (out == nullptr ||
       ncodes > (std::numeric_limits<size_t>::max() - kDecodePadding) / kMaxTokenSize ||
       out_capacity < ncodes * kMaxTokenSize + kDecodePadding) {
-    throw std::invalid_argument("OnPair output buffer is too small");
+    throw ParquetException("OnPair output buffer is too small");
   }
   // The same single-store copy widths as DecompressThroughView, for the same reason.
   const size_t maxlen = dict.max_token_len;
@@ -1457,10 +1457,10 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
   ValidateRows(bytes, bytes_len, offsets, num_rows);
   if (!std::isfinite(opts.base.threshold_fraction) ||
       opts.base.threshold_fraction <= 0.0 || opts.base.threshold_fraction > 1.0) {
-    throw std::invalid_argument("OnPair threshold fraction must be in (0, 1]");
+    throw ParquetException("OnPair threshold fraction must be in (0, 1]");
   }
   if (opts.budgets.empty()) {
-    throw std::invalid_argument("OnPair needs at least one dictionary budget");
+    throw ParquetException("OnPair needs at least one dictionary budget");
   }
 
   std::vector<BudgetCandidate> cands;

@@ -151,7 +151,7 @@ struct Column {
 /// row offsets, up to 2 bytes per input byte for the codes, and the dictionary, at
 /// most 1 MiB of tokens and its matcher. Training stops after max_training_bytes;
 /// tokenizing is one pass over the input. Allocation failure throws std::bad_alloc
-/// and malformed arguments std::invalid_argument; neither leaves partial output.
+/// and malformed arguments ParquetException; neither leaves partial output.
 /// `offsets` has length num_rows + 1; row i is bytes[offsets[i]..offsets[i+1]].
 PARQUET_EXPORT
 Column Compress(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,

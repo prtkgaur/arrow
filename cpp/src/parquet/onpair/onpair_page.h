@@ -20,7 +20,7 @@
 //
 // Every reader here rejects a malformed page and reads nothing outside the buffer it
 // is given: callers need no padding after a page or a dictionary. A malformed input
-// throws std::invalid_argument. Output buffers still take kDecodePadding bytes past the
+// throws ParquetException. Output buffers still take kDecodePadding bytes past the
 // decoded length, which the decoder over-stores.
 
 #pragma once

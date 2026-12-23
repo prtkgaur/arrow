@@ -26,11 +26,11 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
-#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
 
+#include "parquet/exception.h"
 #include "parquet/onpair/onpair.h"
 #include "parquet/onpair/onpair_page.h"
 #include "parquet/onpair/test_util.h"
@@ -221,7 +221,7 @@ class OnPairMalformedDictionaryTest : public ::testing::TestWithParam<Malformed>
 
 TEST_P(OnPairMalformedDictionaryTest, IsRejected) {
   const Exact d(GetParam().bytes);
-  EXPECT_THROW(ParseDictionary(d.data.get(), d.size), std::invalid_argument);
+  EXPECT_THROW(ParseDictionary(d.data.get(), d.size), ParquetException);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -248,7 +248,7 @@ TEST_P(OnPairMalformedPageTest, IsRejected) {
   std::vector<int32_t> offsets(16);
   EXPECT_THROW(
       DecodePage(view, p.data.get(), p.size, out.data(), out.size(), offsets.data()),
-      std::invalid_argument);
+      ParquetException);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -289,30 +289,30 @@ class OnPairPageReaderTest : public ::testing::Test {
 TEST_F(OnPairPageReaderTest, RejectsOutputSmallerThanTheValues) {
   EXPECT_THROW(
       DecodePage(view_, page_.data.get(), page_.size, out_.data(), 7, offsets_.data()),
-      std::invalid_argument);
+      ParquetException);
 }
 
 TEST_F(OnPairPageReaderTest, RejectsNullOutput) {
   EXPECT_THROW(
       DecodePage(view_, page_.data.get(), page_.size, nullptr, 64, offsets_.data()),
-      std::invalid_argument);
+      ParquetException);
 }
 
 TEST_F(OnPairPageReaderTest, RejectsNullOffsets) {
   EXPECT_THROW(
       DecodePage(view_, page_.data.get(), page_.size, out_.data(), out_.size(), nullptr),
-      std::invalid_argument);
+      ParquetException);
 }
 
 TEST_F(OnPairPageReaderTest, RejectsRowOutOfRange) {
   EXPECT_THROW(
       DecodeRow(view_, page_.data.get(), page_.size, 3, out_.data(), out_.size()),
-      std::invalid_argument);
+      ParquetException);
 }
 
 TEST_F(OnPairPageReaderTest, RejectsRowOutputBelowMaximalTokens) {
   EXPECT_THROW(DecodeRow(view_, page_.data.get(), page_.size, 0, out_.data(), 16),
-               std::invalid_argument);
+               ParquetException);
 }
 
 // A single-row read walks the counts from its index entry, so a count that runs past
@@ -320,47 +320,47 @@ TEST_F(OnPairPageReaderTest, RejectsRowOutputBelowMaximalTokens) {
 TEST_F(OnPairPageReaderTest, RowReadRejectsCountPastTheCodes) {
   const Exact bad(With(kDocumentedPage, 6, 0x23));
   EXPECT_THROW(DecodeRow(view_, bad.data.get(), bad.size, 2, out_.data(), out_.size()),
-               std::invalid_argument);
+               ParquetException);
 }
 
 // With its index entry changed, reading row 0 would return another row's bytes.
 TEST_F(OnPairPageReaderTest, RowReadRejectsWrongIndexEntry) {
   const Exact bad(With(kDocumentedPage, 7, 0x01));
   EXPECT_THROW(DecodeRow(view_, bad.data.get(), bad.size, 0, out_.data(), out_.size()),
-               std::invalid_argument);
+               ParquetException);
 }
 
 TEST_F(OnPairPageReaderTest, RowReadRejectsPageWithUncheckedRowLocator) {
   const PageView unchecked = ParsePage(page_.data.get(), page_.size, view_.num_tokens());
   EXPECT_THROW(DecodeRow(view_, unchecked, 0, out_.data(), out_.size()),
-               std::invalid_argument);
+               ParquetException);
 }
 
 TEST_F(OnPairPageReaderTest, RejectsCodesForAnEmptyDictionary) {
-  EXPECT_THROW(ParsePage(page_.data.get(), page_.size, 0), std::invalid_argument);
+  EXPECT_THROW(ParsePage(page_.data.get(), page_.size, 0), ParquetException);
 }
 
 TEST(OnPairPageWriter, RejectsRowsPastTheColumn) {
   const Column col = test::SyntheticColumn(5, 10, 3);
-  EXPECT_THROW(EncodePage(col, 5, 6), std::invalid_argument);
+  EXPECT_THROW(EncodePage(col, 5, 6), ParquetException);
 }
 
 TEST(OnPairPageWriter, RejectsCodePastTheDictionary) {
   Column col = test::SyntheticColumn(5, 10, 3);
   col.codes[0] = 5;
-  EXPECT_THROW(EncodePage(col, 0, 10), std::invalid_argument);
+  EXPECT_THROW(EncodePage(col, 0, 10), ParquetException);
 }
 
 TEST(OnPairPageWriter, RejectsEmptyToken) {
   Column col = test::SyntheticColumn(5, 10, 3);
   col.dict.offsets[2] = col.dict.offsets[1];
-  EXPECT_THROW(SerializeDictionary(col.dict), std::invalid_argument);
+  EXPECT_THROW(SerializeDictionary(col.dict), ParquetException);
 }
 
 TEST(OnPairPageWriter, RejectsDictionaryWithoutOffsets) {
   Column col = test::SyntheticColumn(5, 10, 3);
   col.dict.offsets.clear();
-  EXPECT_THROW(SerializeDictionary(col.dict), std::invalid_argument);
+  EXPECT_THROW(SerializeDictionary(col.dict), ParquetException);
 }
 
 bool ReadFile(const std::string& path, std::vector<uint8_t>* out) {

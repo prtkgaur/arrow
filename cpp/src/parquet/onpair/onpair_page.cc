@@ -20,17 +20,14 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
-#include <stdexcept>
-#include <string>
 
+#include "parquet/exception.h"
 #include "parquet/onpair/onpair_internal.h"
 
 namespace parquet::onpair {
 namespace {
 
-[[noreturn]] void Bad(const char* what) {
-  throw std::invalid_argument(std::string("OnPair ") + what);
-}
+[[noreturn]] void Bad(const char* what) { throw ParquetException("OnPair ", what); }
 
 // ceil(n * bits / 8), the bytes of n bit-packed values, or a throw if that overflows.
 size_t SectionBytes(uint64_t n, size_t bits) {

@@ -2675,28 +2675,20 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
   OnPairDecoder(const ColumnDescriptor* descr, const uint8_t* dictionary,
                 int64_t dictionary_size, ::arrow::MemoryPool* pool)
       : DecoderImpl(descr, Encoding::ONPAIR), pool_(pool) {
-    try {
-      view_.Build(
-          onpair::ParseDictionary(dictionary, static_cast<size_t>(dictionary_size)));
-    } catch (const std::invalid_argument& e) {
-      throw ParquetException("Invalid ONPAIR dictionary page: ", e.what());
-    }
+    view_.Build(
+        onpair::ParseDictionary(dictionary, static_cast<size_t>(dictionary_size)));
   }
 
   // The page is checked and decoded on its first read, not here: the column reader
   // sets every page it reaches, including pages it then skips whole.
   void SetData(int num_values, const uint8_t* data, int len) override {
-    try {
-      const onpair::PageView v =
-          onpair::ParsePage(data, static_cast<size_t>(len), view_.num_tokens());
-      // The page stores its non-null values; the page header counts nulls as well.
-      if (v.num_rows > static_cast<uint64_t>(num_values)) {
-        throw ParquetException("ONPAIR page holds more values than its header");
-      }
-      num_values_ = static_cast<int>(v.num_rows);
-    } catch (const std::invalid_argument& e) {
-      throw ParquetException("Invalid ONPAIR page: ", e.what());
+    const onpair::PageView v =
+        onpair::ParsePage(data, static_cast<size_t>(len), view_.num_tokens());
+    // The page stores its non-null values; the page header counts nulls as well.
+    if (v.num_rows > static_cast<uint64_t>(num_values)) {
+      throw ParquetException("ONPAIR page holds more values than its header");
     }
+    num_values_ = static_cast<int>(v.num_rows);
     page_ = data;
     page_size_ = len;
     decoded_rows_ = -1;
@@ -2812,25 +2804,21 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
   // The whole current page into decoded_ and offsets_, once.
   void DecodePage() {
     if (decoded_rows_ >= 0) return;
-    try {
-      const onpair::PageView v =
-          onpair::ParsePage(page_, static_cast<size_t>(page_size_), view_.num_tokens());
-      const int64_t capacity = static_cast<int64_t>(v.decoded_bytes) +
-                               static_cast<int64_t>(onpair::kDecodePadding);
-      if (!decoded_) {
-        PARQUET_ASSIGN_OR_THROW(decoded_,
-                                ::arrow::AllocateResizableBuffer(capacity, pool_));
-      } else {
-        PARQUET_THROW_NOT_OK(decoded_->Resize(capacity, /*shrink_to_fit=*/false));
-      }
-      offsets_.resize(static_cast<size_t>(v.num_rows) + 1);
-      onpair::DecodePage(view_, page_, static_cast<size_t>(page_size_),
-                         decoded_->mutable_data(), static_cast<size_t>(capacity),
-                         offsets_.data());
-      decoded_rows_ = static_cast<int64_t>(v.num_rows);
-    } catch (const std::invalid_argument& e) {
-      throw ParquetException("Invalid ONPAIR page: ", e.what());
+    const onpair::PageView v =
+        onpair::ParsePage(page_, static_cast<size_t>(page_size_), view_.num_tokens());
+    const int64_t capacity = static_cast<int64_t>(v.decoded_bytes) +
+                             static_cast<int64_t>(onpair::kDecodePadding);
+    if (!decoded_) {
+      PARQUET_ASSIGN_OR_THROW(decoded_,
+                              ::arrow::AllocateResizableBuffer(capacity, pool_));
+    } else {
+      PARQUET_THROW_NOT_OK(decoded_->Resize(capacity, /*shrink_to_fit=*/false));
     }
+    offsets_.resize(static_cast<size_t>(v.num_rows) + 1);
+    onpair::DecodePage(view_, page_, static_cast<size_t>(page_size_),
+                       decoded_->mutable_data(), static_cast<size_t>(capacity),
+                       offsets_.data());
+    decoded_rows_ = static_cast<int64_t>(v.num_rows);
   }
 
   // The next `n` values into temp_, all of them or a ParquetException.
