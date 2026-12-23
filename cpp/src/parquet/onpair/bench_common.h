@@ -1,23 +1,22 @@
-// Licensed to the Apache Software Foundation (ASF) under one or more
-// contributor license agreements. See the NOTICE file distributed with this
-// work for additional information regarding copyright ownership. The ASF
-// licenses this file to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
 //
 //   http://www.apache.org/licenses/LICENSE-2.0
 //
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
-// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
-// License for the specific language governing permissions and limitations
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
 // under the License.
 
-// Pieces shared by the standalone string-encoding benchmarks: the packed corpus
-// representation, the size-accounting helpers, and the timing conventions.
-//
-// Every codec a benchmark compares has to be charged the same way for a ratio
-// to mean anything, so the accounting lives here and nowhere else.
+// Shared by the OnPair benchmarks: the packed corpus representation, the size
+// accounting every codec is charged by, and the timing conventions.
 
 #pragma once
 
@@ -32,20 +31,10 @@
 #include <string>
 #include <vector>
 
-// zstd: declare the small, ABI-stable subset we use so the standalone build
-// needs only the installed libzstd (no dev header). Link libzstd.so directly.
-extern "C" {
-size_t ZSTD_compress(void* dst, size_t dstCapacity, const void* src, size_t srcSize,
-                     int level);
-size_t ZSTD_decompress(void* dst, size_t dstCapacity, const void* src,
-                       size_t compressedSize);
-size_t ZSTD_compressBound(size_t srcSize);
-unsigned ZSTD_isError(size_t code);
-// lz4 (fast block compressor) - ABI-stable subset; link the installed liblz4.
-int LZ4_compressBound(int inputSize);
-int LZ4_compress_default(const char* src, char* dst, int srcSize, int dstCapacity);
-int LZ4_decompress_safe(const char* src, char* dst, int compressedSize, int dstCapacity);
-}
+#include <lz4.h>
+#include <zstd.h>
+
+#include "parquet/onpair/onpair_internal.h"
 
 namespace bench {
 
@@ -61,17 +50,6 @@ inline double Median(std::vector<double> v) {
   return v[v.size() / 2];
 }
 
-// Bits to store a value in [0, x]  (x==0 -> 0 bits).
-inline size_t BitWidth(uint64_t x) {
-  return x == 0 ? 0 : 64 - static_cast<size_t>(__builtin_clzll(x));
-}
-// Bits to index `count` distinct symbols [0, count)  (== ceil(log2 count), >=1).
-inline size_t IndexBits(size_t count) {
-  return count <= 1
-             ? 1
-             : (64 -
-                static_cast<size_t>(__builtin_clzll(static_cast<uint64_t>(count - 1))));
-}
 inline size_t BitPackedBytes(size_t n, size_t bits) { return (n * bits + 7) / 8; }
 
 // A packed corpus: concatenated bytes + (n+1) u32 offsets.
@@ -96,7 +74,8 @@ struct Corpus {
   // family embed their lengths in the encoded payload, so adding this on top
   // would count row boundaries twice.
   size_t len_array_bytes() const {
-    return BitPackedBytes(n_rows(), std::max<size_t>(1, BitWidth(max_row_len())));
+    return BitPackedBytes(
+        n_rows(), std::max<size_t>(1, parquet::onpair::internal::BitsFor(max_row_len())));
   }
 };
 

@@ -1,19 +1,21 @@
-// Licensed to the Apache Software Foundation (ASF) under one or more
-// contributor license agreements. See the NOTICE file distributed with this
-// work for additional information regarding copyright ownership. The ASF
-// licenses this file to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
 //
 //   http://www.apache.org/licenses/LICENSE-2.0
 //
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
-// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
-// License for the specific language governing permissions and limitations
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
 // under the License.
 
-// What does it cost to read some rows of a string column, rather than all of them?
+// The cost of reading some rows of a string column, beside reading all of them.
 //
 // A query engine often wants a few rows: a point lookup, a join probe, or the
 // survivors of a filter on another column. This benchmark lays every codec out the
@@ -65,18 +67,10 @@
 //   dict_dba_load_us  the same from the DELTA_BYTE_ARRAY form, through libparquet's
 //                     decoder
 //
-// Build (from the repo root), with libparquet from an -O3 build in cpp/build-ra:
-//   g++ -std=c++20 -O3 -march=native -Icpp/src -Icpp/build-ra/src -Icpp/thirdparty/fsst
-//   cpp/thirdparty/fsst/libfsst.cpp cpp/thirdparty/fsst/fsst_avx512.cpp
-//   cpp/src/parquet/onpair/onpair.cc cpp/src/parquet/onpair/random_access_benchmark.cc
-//   cpp/build-ra/release/libparquet.so cpp/build-ra/release/libarrow.so
-//   /usr/lib64/libzstd.so.1 /usr/lib64/liblz4.so.1
-//   -Wl,-rpath,$PWD/cpp/build-ra/release -o /tmp/random_access_bench
+// Built by the CMake target parquet-onpair-random-access-benchmark.
 //
-//   plus the include directory and libbenchmark.a of a Google Benchmark install. The
-//   CMake target, parquet-onpair-random-access-benchmark, links all of these.
-//
-// Run:  taskset -c <idle core> /tmp/random_access_bench <corpora_dir> [name filter]
+// Run:  taskset -c <idle core> parquet-onpair-random-access-benchmark <corpora_dir>
+//       [name filter]
 // Output is one tab-separated line per measurement: corpus, codec, metric, value.
 //
 // --page-bytes=N cuts pages at N bytes of PLAIN instead of 1 MiB, and --codecs=a,b
@@ -187,7 +181,7 @@ Packed Pack(const std::vector<uint64_t>& vals) {
   uint64_t max = 0;
   for (uint64_t v : vals) max = std::max(max, v);
   Packed out;
-  out.bits = std::max<size_t>(1, BitWidth(max));
+  out.bits = std::max<size_t>(1, op::internal::BitsFor(max));
   out.bytes = BitPackedBytes(vals.size(), out.bits);
   out.data.assign(out.bytes + kBitPad, 0);
   for (size_t i = 0; i < vals.size(); ++i) {
@@ -613,12 +607,13 @@ class OnPairCodec : public PagedCodec {
   }
 
   std::vector<std::pair<std::string, double>> Notes() const override {
-    return {{"budget", static_cast<double>(chosen_budget_)},
-            {"code_bits", static_cast<double>(code_bits_)},
-            {"tokens", static_cast<double>(num_tokens_)},
-            {"dict_bytes", static_cast<double>(dict_page_.size())},
-            {"dict_dba_bytes", static_cast<double>(dict_dba_.size() + dict_header_bytes_)},
-            {"dict_by_length_bytes", static_cast<double>(dict_by_length_bytes_)}};
+    return {
+        {"budget", static_cast<double>(chosen_budget_)},
+        {"code_bits", static_cast<double>(code_bits_)},
+        {"tokens", static_cast<double>(num_tokens_)},
+        {"dict_bytes", static_cast<double>(dict_page_.size())},
+        {"dict_dba_bytes", static_cast<double>(dict_dba_.size() + dict_header_bytes_)},
+        {"dict_by_length_bytes", static_cast<double>(dict_by_length_bytes_)}};
   }
 
   // The DELTA_BYTE_ARRAY form of the tokens, in their stored (sorted) order, and the
@@ -632,8 +627,8 @@ class OnPairCodec : public PagedCodec {
     std::vector<parquet::ByteArray> tokens(n);
     std::vector<uint64_t> per_length(op::kMaxTokenSize + 1, 0);
     for (size_t t = 0; t < n; ++t) {
-      tokens[t] = parquet::ByteArray(static_cast<uint32_t>(dict.token_len(t)),
-                                     dict.token_ptr(t));
+      tokens[t] =
+          parquet::ByteArray(static_cast<uint32_t>(dict.token_len(t)), dict.token_ptr(t));
       ++per_length[dict.token_len(t)];
     }
     auto enc = parquet::MakeTypedEncoder<parquet::ByteArrayType>(
@@ -787,7 +782,8 @@ void MeasureCodec(const Corpus& c, const Pages& pages, const Factory& make,
        static_cast<double>(c.raw_bytes()) / static_cast<double>(codec->StoredBytes()));
   Emit(c.name, name, "stored_bytes", static_cast<double>(codec->StoredBytes()));
   Emit(c.name, name, "encode_mibs", Median(std::move(enc)));
-  if (auto* onpair = dynamic_cast<OnPairCodec*>(codec.get())) onpair->PriceDictionaryForms();
+  if (auto* onpair = dynamic_cast<OnPairCodec*>(codec.get()))
+    onpair->PriceDictionaryForms();
   for (const auto& [metric, value] : codec->Notes()) Emit(c.name, name, metric, value);
 
   Emit(c.name, name, "load_us", 1e6 * TimePerCall([&] { codec->Load(); }));

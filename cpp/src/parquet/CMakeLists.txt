@@ -538,7 +538,8 @@ if(ARROW_BUILD_BENCHMARKS AND TARGET LZ4::lz4 AND ARROW_ZSTD_LIBZSTD)
                                 LZ4::lz4 ${ARROW_ZSTD_LIBZSTD})
   add_executable(parquet-onpair-parquet-benchmark onpair/onpair_parquet_benchmark.cc)
   target_link_libraries(parquet-onpair-parquet-benchmark
-                        PRIVATE ${_parquet_onpair_library} benchmark::benchmark)
+                        PRIVATE ${_parquet_onpair_library} benchmark::benchmark
+                                LZ4::lz4 ${ARROW_ZSTD_LIBZSTD})
   add_dependencies(parquet-benchmarks parquet-onpair-random-access-benchmark
                    parquet-onpair-parquet-benchmark)
 endif()

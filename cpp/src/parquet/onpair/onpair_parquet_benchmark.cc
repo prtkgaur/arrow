@@ -194,8 +194,7 @@ std::shared_ptr<arrow::Table> Read(const std::shared_ptr<arrow::Buffer>& file) {
   PARQUET_ASSIGN_OR_THROW(
       reader, parquet::arrow::OpenFile(std::make_shared<arrow::io::BufferReader>(file),
                                        arrow::default_memory_pool()));
-  std::shared_ptr<arrow::Table> out;
-  PARQUET_THROW_NOT_OK(reader->ReadTable(&out));
+  PARQUET_ASSIGN_OR_THROW(auto out, reader->ReadTable());
   return out;
 }
 
