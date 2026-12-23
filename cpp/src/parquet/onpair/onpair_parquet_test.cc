@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <random>
@@ -37,6 +39,8 @@
 #include "arrow/memory_pool.h"
 #include "arrow/table.h"
 #include "arrow/testing/gtest_util.h"
+#include "arrow/util/bitmap_builders.h"
+#include "arrow/util/compression.h"
 #include "parquet/arrow/reader.h"
 #include "parquet/arrow/writer.h"
 #include "parquet/column_page.h"
@@ -100,9 +104,7 @@ std::shared_ptr<::arrow::Array> TextColumn(int n, bool nulls) {
     }
     ARROW_EXPECT_OK(builder.Append(v));
   }
-  std::shared_ptr<::arrow::Array> out;
-  ARROW_EXPECT_OK(builder.Finish(&out));
-  return out;
+  return builder.Finish().ValueOrDie();
 }
 
 // The values of a chunked binary-like or dictionary-of-string column, nulls as nullopt.
@@ -146,9 +148,7 @@ std::shared_ptr<::arrow::Array> RandomBytes(int n) {
     for (char& c : v) c = static_cast<char>(rng());
     ARROW_EXPECT_OK(builder.Append(v));
   }
-  std::shared_ptr<::arrow::Array> out;
-  ARROW_EXPECT_OK(builder.Finish(&out));
-  return out;
+  return builder.Finish().ValueOrDie();
 }
 
 std::shared_ptr<Table> OneColumn(const std::shared_ptr<::arrow::Array>& values,
@@ -277,9 +277,8 @@ TEST(OnPair, EmptyAndAllNullColumns) {
     ARROW_EXPECT_OK(empty_values.Append(""));
     ARROW_EXPECT_OK(nulls.AppendNull());
   }
-  std::shared_ptr<::arrow::Array> a, b;
-  ARROW_EXPECT_OK(empty_values.Finish(&a));
-  ARROW_EXPECT_OK(nulls.Finish(&b));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<::arrow::Array> a, empty_values.Finish());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<::arrow::Array> b, nulls.Finish());
   for (const auto& values : {a, b, a->Slice(0, 0)}) {
     auto table = OneColumn(values);
     auto file = Write(*table, OnPairProperties(ParquetDataPageVersion::V1,
@@ -416,8 +415,7 @@ TEST(OnPair, PlainPrefixStreamsPlain) {
     }
     ARROW_EXPECT_OK(builder.Append(v));
   }
-  std::shared_ptr<::arrow::Array> values;
-  ARROW_EXPECT_OK(builder.Finish(&values));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<::arrow::Array> values, builder.Finish());
   auto table = OneColumn(values);
   auto file = Write(*table, OnPairProperties(ParquetDataPageVersion::V1,
                                              Compression::UNCOMPRESSED, 4096));
@@ -434,8 +432,8 @@ TEST(OnPair, NeverLargerThanPlain) {
   std::string blob(1000, '\0');
   for (char& c : blob) c = static_cast<char>(rng());
   for (int i = 0; i < 3000; ++i) ARROW_EXPECT_OK(repeated.Append(blob));
-  std::shared_ptr<::arrow::Array> repeated_values;
-  ARROW_EXPECT_OK(repeated.Finish(&repeated_values));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<::arrow::Array> repeated_values,
+                       repeated.Finish());
   for (const auto& values :
        {TextColumn(20000, /*nulls=*/false), RandomBytes(5000), repeated_values}) {
     auto table = OneColumn(values);
@@ -451,7 +449,8 @@ TEST(OnPair, NeverLargerThanPlain) {
                                      ->max_row_group_length(6000)
                                      ->build());
       EXPECT_LE(onpair->size(), plain->size() + 64)
-          << values->type()->ToString() << " " << static_cast<int>(codec);
+          << values->type()->ToString() << " "
+          << ::arrow::util::Codec::GetCodecAsString(codec);
       ::arrow::AssertTablesEqual(*table, *Read(onpair));
     }
   }
@@ -477,20 +476,12 @@ TEST(OnPair, ListAndStructColumns) {
       }
     }
   }
-  std::shared_ptr<::arrow::Array> list_values;
-  ARROW_EXPECT_OK(lists.Finish(&list_values));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<::arrow::Array> list_values, lists.Finish());
 
   auto inner = TextColumn(8000, /*nulls=*/true);
-  std::vector<bool> valid(8000);
+  std::vector<uint8_t> valid(8000);
   for (int i = 0; i < 8000; ++i) valid[i] = i % 13 != 0;
-  ::arrow::TypedBufferBuilder<bool> bits;
-  ARROW_EXPECT_OK(bits.Append(valid.size(), true));
-  std::shared_ptr<::arrow::Buffer> validity;
-  {
-    ::arrow::TypedBufferBuilder<bool> b;
-    for (bool v : valid) ARROW_EXPECT_OK(b.Append(v));
-    ARROW_EXPECT_OK(b.Finish(&validity));
-  }
+  ASSERT_OK_AND_ASSIGN(auto validity, ::arrow::internal::BytesToBits(valid));
   auto struct_type = ::arrow::struct_({::arrow::field("s", ::arrow::utf8())});
   auto struct_values = std::make_shared<::arrow::StructArray>(
       struct_type, 8000, std::vector<std::shared_ptr<::arrow::Array>>{inner}, validity);

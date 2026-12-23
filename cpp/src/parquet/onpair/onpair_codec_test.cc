@@ -290,11 +290,12 @@ TEST(OnPairCompressAuto, StoresOnlyTheTokensItUses) {
 
 TEST(OnPairCompress, KeepsUnusedTokensUnlessAskedToPrune) {
   const Rows rows = EnumRows();
-  Config config;
-  config.max_dict_bits = 12;
-  config.prune_absent_literals = true;
-  EXPECT_GT(test::Compress(rows, config).dict.num_tokens(),
-            test::CompressAuto(rows).dict.num_tokens());
+  Config config{.prune_absent_literals = true};
+  const Column kept = test::Compress(rows, config);
+  config.prune_unused_tokens = true;
+  const Column pruned = test::Compress(rows, config);
+  EXPECT_GT(kept.dict.num_tokens(), pruned.dict.num_tokens());
+  EXPECT_EQ(DecodeColumn(pruned), DecodeColumn(kept));
 }
 
 // Shared structure for the trainer to pair, and enough distinct tail that a wide
@@ -499,7 +500,7 @@ TEST_F(OnPairDecodeTest, DecompressIntoRequiresDecodePadding) {
 // Through the view, the decode loop checks the output as it writes rather than
 // requiring the padded size up front.
 TEST_F(OnPairDecodeTest, StridedDecodeFitsDecodedBytesPlusPadding) {
-  std::unique_ptr<uint8_t[]> out(new uint8_t[DecodedLen(col_) + kDecodePadding]);
+  auto out = std::make_unique<uint8_t[]>(DecodedLen(col_) + kDecodePadding);
   const size_t n =
       DecompressPacked(view_, packed_.data(), packed_.size(), col_.codes.size(), width_,
                        out.get(), DecodedLen(col_) + kDecodePadding);
@@ -611,7 +612,7 @@ TEST_P(OnPairTightOutputTest, DecodesOrRejectsEveryCapacity) {
     const std::vector<uint8_t> packed = PackValues(codes.data(), n, bits);
     const size_t want = expect.size();
     for (size_t cap = want + kDecodePadding + 1; cap-- > 0;) {
-      std::unique_ptr<uint8_t[]> out(new uint8_t[cap == 0 ? 1 : cap]);
+      auto out = std::make_unique<uint8_t[]>(cap == 0 ? 1 : cap);
       bool threw = false;
       size_t got = 0;
       try {

@@ -139,6 +139,9 @@ inline std::string Hex(std::string_view v) {
 // hide a change to the reader; onpair_reference_decoder.py, written from
 // OnPairFormat.md alone, decodes the same files. The mixed chunk is trained, so
 // rewriting the fixtures after a change to the trainer changes its bytes.
+inline constexpr const char* kFixtureNames[] = {"documented", "mixed", "width11",
+                                                "empty"};
+
 struct Fixture {
   std::string name;
   Column col;
@@ -166,10 +169,11 @@ inline std::vector<Fixture> Fixtures() {
     }
   }
   std::vector<Fixture> out;
-  out.push_back({"documented", DocumentedColumn(), 3});
-  out.push_back({"mixed", CompressAuto(Rows(mixed)), 100});
-  out.push_back({"width11", SyntheticColumn(1500, 100, 11), 40});
-  out.push_back({"empty", CompressAuto(Rows(std::vector<std::string>(70, ""))), 64});
+  out.push_back({kFixtureNames[0], DocumentedColumn(), 3});
+  out.push_back({kFixtureNames[1], CompressAuto(Rows(mixed)), 100});
+  out.push_back({kFixtureNames[2], SyntheticColumn(1500, 100, 11), 40});
+  out.push_back(
+      {kFixtureNames[3], CompressAuto(Rows(std::vector<std::string>(70, ""))), 64});
   return out;
 }
 

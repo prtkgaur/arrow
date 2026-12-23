@@ -41,7 +41,8 @@ namespace {
 // A heap block holding exactly `bytes`, nothing after it.
 struct Exact {
   explicit Exact(const std::vector<uint8_t>& bytes)
-      : data(new uint8_t[bytes.empty() ? 1 : bytes.size()]), size(bytes.size()) {
+      : data(std::make_unique<uint8_t[]>(bytes.empty() ? 1 : bytes.size())),
+        size(bytes.size()) {
     if (!bytes.empty()) std::memcpy(data.get(), bytes.data(), size);
   }
   std::unique_ptr<uint8_t[]> data;
@@ -52,9 +53,35 @@ std::string AsString(const uint8_t* data, size_t size) {
   return std::string(reinterpret_cast<const char*>(data), size);
 }
 
-// Writes the column as one dictionary page and pages of `rows_per_page` rows, reads it
-// back as a reader would, and compares every page and every row read alone with the
-// column.
+// Writes rows [first, first + n) of the column as one page, then compares the page and
+// every row read alone with the column.
+void ExpectPageRoundTrip(const StridedDictionary& view, const Column& col, size_t first,
+                         size_t n) {
+  const Exact page(EncodePage(col, first, n));
+  EXPECT_EQ(page.size, EncodedPageBytes(col, first, n)) << "page at row " << first;
+  const std::vector<std::string> want = test::RowValues(col, first, n);
+  size_t total = 0;
+  for (const auto& v : want) total += v.size();
+  std::vector<uint8_t> out(total + kDecodePadding);
+  std::vector<int32_t> offsets(n + 1);
+  ASSERT_EQ(DecodePage(view, page.data.get(), page.size, out.data(), out.size(),
+                       offsets.data()),
+            total)
+      << "page at row " << first;
+  for (size_t i = 0; i < n; ++i) {
+    ASSERT_EQ(AsString(out.data() + offsets[i], offsets[i + 1] - offsets[i]), want[i])
+        << "row " << first + i << " in its page";
+    std::vector<uint8_t> one(
+        (col.row_offsets[first + i + 1] - col.row_offsets[first + i]) * kMaxTokenSize +
+        kDecodePadding);
+    const size_t len =
+        DecodeRow(view, page.data.get(), page.size, i, one.data(), one.size());
+    ASSERT_EQ(AsString(one.data(), len), want[i]) << "row " << first + i << " alone";
+  }
+}
+
+// Writes the column as one dictionary page and pages of `rows_per_page` rows, a column
+// without rows as one empty page, and reads it back as a reader would.
 void ExpectPagesRoundTrip(const Column& col, size_t rows_per_page) {
   const Exact dict_page(SerializeDictionary(col.dict));
   EXPECT_EQ(dict_page.size, SerializedDictionaryBytes(col.dict));
@@ -66,30 +93,13 @@ void ExpectPagesRoundTrip(const Column& col, size_t rows_per_page) {
   view.Build(dict);
 
   const size_t rows = col.num_rows();
-  for (size_t first = 0; first < rows || first == 0; first += rows_per_page) {
-    const size_t n = std::min(rows_per_page, rows - first);
-    const Exact page(EncodePage(col, first, n));
-    EXPECT_EQ(page.size, EncodedPageBytes(col, first, n)) << "page at row " << first;
-    const std::vector<std::string> want = test::RowValues(col, first, n);
-    size_t total = 0;
-    for (const auto& v : want) total += v.size();
-    std::vector<uint8_t> out(total + kDecodePadding);
-    std::vector<int32_t> offsets(n + 1);
-    ASSERT_EQ(DecodePage(view, page.data.get(), page.size, out.data(), out.size(),
-                         offsets.data()),
-              total)
-        << "page at row " << first;
-    for (size_t i = 0; i < n; ++i) {
-      ASSERT_EQ(AsString(out.data() + offsets[i], offsets[i + 1] - offsets[i]), want[i])
-          << "row " << first + i << " in its page";
-      std::vector<uint8_t> one(
-          (col.row_offsets[first + i + 1] - col.row_offsets[first + i]) * kMaxTokenSize +
-          kDecodePadding);
-      const size_t len =
-          DecodeRow(view, page.data.get(), page.size, i, one.data(), one.size());
-      ASSERT_EQ(AsString(one.data(), len), want[i]) << "row " << first + i << " alone";
-    }
-    if (rows == 0) break;
+  if (rows == 0) {
+    ASSERT_NO_FATAL_FAILURE(ExpectPageRoundTrip(view, col, 0, 0));
+    return;
+  }
+  for (size_t first = 0; first < rows; first += rows_per_page) {
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectPageRoundTrip(view, col, first, std::min(rows_per_page, rows - first)));
   }
 }
 
@@ -370,12 +380,11 @@ bool ReadFile(const std::string& path, std::vector<uint8_t>* out) {
   return true;
 }
 
-// The committed fixtures, not freshly written pages, so that a change to the writer
-// cannot hide a change to the reader. See test_util.h for their layout.
+// See test_util.h for why the fixtures are committed and how they are laid out.
 TEST(OnPairPage, DecodesCommittedFixtures) {
-  for (const test::Fixture& fixture : test::Fixtures()) {
-    SCOPED_TRACE(fixture.name);
-    const std::string base = std::string(ONPAIR_FIXTURE_DIR) + "/" + fixture.name;
+  for (const char* name : test::kFixtureNames) {
+    SCOPED_TRACE(name);
+    const std::string base = std::string(ONPAIR_FIXTURE_DIR) + "/" + name;
     std::vector<uint8_t> bytes;
     ASSERT_TRUE(ReadFile(base + ".dictionary", &bytes)) << "missing " << base;
     const Exact dict_page(bytes);
