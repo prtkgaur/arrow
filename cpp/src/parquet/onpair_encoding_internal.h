@@ -81,18 +81,22 @@ class OnPairChunkEncoder {
 
 /// Estimated bytes an ONPAIR encoder holds before it trains: 64 MiB, unless a test
 /// set it.
+PARQUET_EXPORT
 int64_t OnPairHoldLimit();
 
 /// For tests and benchmarks: the hold limit of encoders made after this call. Global and
 /// unsynchronized: call it only while no other thread is writing.
+PARQUET_EXPORT
 void SetOnPairHoldLimitForTesting(int64_t bytes);
 
 /// For benchmarks: the code widths, in bits, that encoders made after this call train
 /// before keeping the one that stores the chunk smallest. 12 and 16 by default; empty
 /// restores the default. Global and unsynchronized, like SetOnPairHoldLimitForTesting.
+PARQUET_EXPORT
 void SetOnPairWidthsForTesting(std::vector<uint8_t> widths);
 
 /// A decoder for ONPAIR data pages against the dictionary page body `dictionary`.
+PARQUET_EXPORT
 std::unique_ptr<TypedDecoder<ByteArrayType>> MakeOnPairDecoder(
     const ColumnDescriptor* descr, const uint8_t* dictionary, int64_t dictionary_size,
     ::arrow::MemoryPool* pool);

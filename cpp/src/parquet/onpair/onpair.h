@@ -31,6 +31,8 @@
 #include <memory>
 #include <vector>
 
+#include "parquet/platform.h"
+
 namespace parquet::onpair {
 
 /// A token's index in the dictionary, which is also its code in a code stream.
@@ -114,7 +116,7 @@ struct CompactDictionary {
 
 /// Decode-side dictionary with fixed-width slots and a parallel length array.
 /// This is derived from CompactDictionary and is not part of the stored format.
-struct StridedDictionary {
+struct PARQUET_EXPORT StridedDictionary {
   /// One slot per token. Also the decoder's fixed over-read width, and a power of
   /// two <= 64, so a 64-byte-aligned base puts every slot inside a single line.
   static constexpr size_t kStride = kMaxTokenSize;
@@ -151,19 +153,23 @@ struct Column {
 /// tokenizing is one pass over the input. Allocation failure throws std::bad_alloc
 /// and malformed arguments std::invalid_argument; neither leaves partial output.
 /// `offsets` has length num_rows + 1; row i is bytes[offsets[i]..offsets[i+1]].
+PARQUET_EXPORT
 Column Compress(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
                 size_t num_rows, const Config& cfg);
 
 /// Exact decoded byte length of the whole column (sum of token lengths).
+PARQUET_EXPORT
 size_t DecodedLen(const Column& col);
 
 /// Decode the whole column into `out`, returning bytes written.
 /// `out_capacity` must include kDecodePadding beyond the decoded bytes.
+PARQUET_EXPORT
 size_t DecompressInto(const Column& col, uint8_t* out, size_t out_capacity);
 
 /// Pack `n` values (each < 2^bits, bits in 1..=25) LSB-first. The result has 4
 /// trailing pad bytes (so a 4-byte window at the last value is in bounds); the
 /// logical size is (n*bits+7)/8.
+PARQUET_EXPORT
 std::vector<uint8_t> PackValues(const uint32_t* vals, size_t n, size_t bits);
 
 /// Decode a bit-packed code stream: read `bits` per code and gather-copy the
@@ -172,12 +178,14 @@ std::vector<uint8_t> PackValues(const uint32_t* vals, size_t n, size_t bits);
 ///
 /// Builds a StridedDictionary for the call. To decode several streams against one
 /// dictionary, build the view once and use the overload below.
+PARQUET_EXPORT
 size_t DecompressPacked(const CompactDictionary& dict, const uint8_t* packed,
                         size_t packed_size, size_t ncodes, size_t bits, uint8_t* out,
                         size_t out_capacity);
 
 /// The same against a prebuilt view. Throws before any store that would pass
 /// `out_capacity`; the decoded bytes plus kDecodePadding always fit.
+PARQUET_EXPORT
 size_t DecompressPacked(const StridedDictionary& dict, const uint8_t* packed,
                         size_t packed_size, size_t ncodes, size_t bits, uint8_t* out,
                         size_t out_capacity);
@@ -185,6 +193,7 @@ size_t DecompressPacked(const StridedDictionary& dict, const uint8_t* packed,
 /// Same, and writes to before[i] the bytes decoded before code i, so a caller that
 /// knows where each value's codes start can find where its bytes start. `before` must
 /// hold `ncodes` entries.
+PARQUET_EXPORT
 size_t DecompressPackedRecording(const StridedDictionary& dict, const uint8_t* packed,
                                  size_t packed_size, size_t ncodes, size_t bits,
                                  uint8_t* out, size_t out_capacity, uint32_t* before);
@@ -193,6 +202,7 @@ size_t DecompressPackedRecording(const StridedDictionary& dict, const uint8_t* p
 /// reading the codes before them; the range need not start on a byte. Each code is
 /// checked against the dictionary as it is read. `out_capacity` must hold `ncodes`
 /// tokens of kMaxTokenSize bytes plus kDecodePadding.
+PARQUET_EXPORT
 size_t DecompressPackedRange(const StridedDictionary& dict, const uint8_t* packed,
                              size_t packed_size, size_t first_code, size_t ncodes,
                              size_t bits, uint8_t* out, size_t out_capacity);
@@ -208,12 +218,14 @@ struct BudgetCandidate {
 
 /// Bits per stored code for a dictionary of `num_tokens` tokens: ceil(log2), at
 /// least 1. This is narrower than the budget when training stops short of it.
+PARQUET_EXPORT
 uint8_t CodeWidth(size_t num_tokens);
 
 /// Stored bytes of the column as one dictionary page and one data page in the format
 /// of OnPairFormat.md, their headers included and Parquet's page headers not. Cutting
 /// the column into more pages adds a header and some row-locator bytes per page,
 /// about the same for every budget candidate.
+PARQUET_EXPORT
 uint64_t ChunkStoredBytes(const Column& col);
 
 /// Which dictionary budgets to train.
@@ -246,6 +258,7 @@ struct SelectionReport {
 /// The first pass trains and tokenizes each candidate to measure it. The selected
 /// budget is then trained and encoded again by Compress, to avoid retaining every
 /// candidate's code stream, so n budgets cost n + 1 training passes.
+PARQUET_EXPORT
 Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
                     size_t num_rows, const BudgetSearchOptions& opts,
                     SelectionReport* report = nullptr);
@@ -253,12 +266,13 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
 /// The column with only the tokens its codes use, renumbered in their original order,
 /// so a dictionary of n used tokens takes CodeWidth(n)-bit codes. Lossless: decoding
 /// gives the same bytes. See Config::prune_unused_tokens for when not to.
+PARQUET_EXPORT
 Column PruneUnusedTokens(Column col, bool keep_literals = false);
 
 /// Tokenizes rows against a fixed dictionary and keeps its token ids, so values that
 /// arrive after a dictionary is written can be coded with it. Every byte of the input
 /// must have a single-byte token in the dictionary.
-class DictionaryTokenizer {
+class PARQUET_EXPORT DictionaryTokenizer {
  public:
   explicit DictionaryTokenizer(const CompactDictionary& dict);
   ~DictionaryTokenizer();

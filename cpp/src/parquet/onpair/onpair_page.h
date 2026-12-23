@@ -47,25 +47,31 @@ constexpr uint64_t kMaxPageDecodedBytes = std::numeric_limits<int32_t>::max();
 constexpr uint64_t kMaxDictionaryTokens = uint64_t{1} << 16;
 
 /// The dictionary page body: version, token count, token lengths and token bytes.
+PARQUET_EXPORT
 std::vector<uint8_t> SerializeDictionary(const CompactDictionary& dict);
 
 /// Parse and check a dictionary page body. The result owns padded token bytes, so
 /// it can be handed to StridedDictionary::Build directly.
+PARQUET_EXPORT
 CompactDictionary ParseDictionary(const uint8_t* data, size_t size);
 
 /// Stored bytes of SerializeDictionary(dict), without building it.
+PARQUET_EXPORT
 size_t SerializedDictionaryBytes(const CompactDictionary& dict);
 
 /// The data page body for rows [first_row, first_row + num_rows) of `col`, coded
 /// against `col.dict`.
+PARQUET_EXPORT
 std::vector<uint8_t> EncodePage(const Column& col, size_t first_row, size_t num_rows);
 
 /// The same for `num_rows` rows whose codes are codes[row_offsets[i] ..
 /// row_offsets[i + 1]), against `dict`.
+PARQUET_EXPORT
 std::vector<uint8_t> EncodePage(const CompactDictionary& dict, const uint16_t* codes,
                                 const uint32_t* row_offsets, size_t num_rows);
 
 /// Stored bytes of EncodePage(col, first_row, num_rows), without building it.
+PARQUET_EXPORT
 size_t EncodedPageBytes(const Column& col, size_t first_row, size_t num_rows);
 
 /// A parsed data page: the header and where each section starts. Pointers refer to
@@ -93,6 +99,7 @@ struct PageView {
 /// Parse a data page body and check its header and section sizes against each other
 /// and against a dictionary of `num_tokens` tokens. Does not read the sections; the
 /// decoders check those.
+PARQUET_EXPORT
 PageView ParsePage(const uint8_t* page, size_t page_size, size_t num_tokens);
 
 /// Decode every row of a page into concatenated bytes and num_rows + 1 offsets from
@@ -102,6 +109,7 @@ PageView ParsePage(const uint8_t* page, size_t page_size, size_t num_tokens);
 /// decoded_bytes as it decodes; after a rejection the output is unspecified.
 /// `out_capacity` must be at least decoded_bytes + kDecodePadding and `offsets` must
 /// point at num_rows + 1 entries. Returns decoded_bytes.
+PARQUET_EXPORT
 size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
                   uint8_t* out, size_t out_capacity, int32_t* offsets);
 
@@ -109,17 +117,20 @@ size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t pag
 /// row index entry matches them, one pass over the counts, and mark the page checked.
 /// A reader of single rows does this once per page, then reads any row through
 /// DecodeRow without walking the page again.
+PARQUET_EXPORT
 void CheckRowLocator(PageView* v);
 
 /// Decode one row of a page checked by CheckRowLocator, without the rows before it:
 /// one index entry, at most 63 code counts and the row's own codes, which are checked
 /// against the dictionary as they are decoded. `out_capacity` must hold the row's codes
 /// at kMaxTokenSize bytes each plus kDecodePadding. Returns the row's byte length.
+PARQUET_EXPORT
 size_t DecodeRow(const StridedDictionary& dict, const PageView& v, size_t row,
                  uint8_t* out, size_t out_capacity);
 
 /// The same from the page's bytes: parses and checks the page on every call, so use
 /// the PageView form for more than one row of a page.
+PARQUET_EXPORT
 size_t DecodeRow(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
                  size_t row, uint8_t* out, size_t out_capacity);
 
