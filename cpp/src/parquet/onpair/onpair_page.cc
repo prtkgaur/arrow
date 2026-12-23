@@ -161,13 +161,13 @@ void CheckRows(const Column& col, size_t first_row, size_t num_rows) {
 
 // The widths EncodePage gives the counts and the index of these rows: the bits of the
 // largest value, at least 1.
-struct LocatorWidths {
+struct CountAndIndexWidths {
   size_t count_bits = 1, index_bits = 1;
   uint64_t index_entries = 0;
 };
 
-LocatorWidths WidthsFor(const uint32_t* row_offsets, size_t num_rows) {
-  LocatorWidths w;
+CountAndIndexWidths WidthsFor(const uint32_t* row_offsets, size_t num_rows) {
+  CountAndIndexWidths w;
   uint32_t max_count = 0, max_offset = 0;
   for (size_t i = 0; i < num_rows; ++i) {
     if (row_offsets[i + 1] < row_offsets[i]) Bad("row offsets decrease");
@@ -255,7 +255,7 @@ class CodeStream {
 // Checks that the counts add up to the code count and that every row index entry
 // matches them. With `ends`, also writes there the number of codes up to the end of
 // each row.
-void CheckCountsAndIndex(const PageView& v, uint32_t* ends) {
+void ReadCountsAndIndex(const PageView& v, uint32_t* ends) {
   BitReader counts(v.counts, v.counts_size, v.count_bits);
   uint64_t code = 0;
   for (uint64_t r = 0; r < v.num_rows; ++r) {
@@ -272,8 +272,8 @@ void CheckCountsAndIndex(const PageView& v, uint32_t* ends) {
 }
 
 // The bytes EncodePage stores for the per-row code counts and the row index.
-size_t RowLocatorBytes(const uint32_t* row_offsets, size_t num_rows) {
-  const LocatorWidths w = WidthsFor(row_offsets, num_rows);
+size_t CountsAndIndexBytes(const uint32_t* row_offsets, size_t num_rows) {
+  const CountAndIndexWidths w = WidthsFor(row_offsets, num_rows);
   return SectionBytes(num_rows, w.count_bits) +
          SectionBytes(w.index_entries, w.index_bits);
 }
@@ -333,7 +333,7 @@ size_t EncodedPageBytes(const Column& col, size_t first_row, size_t num_rows) {
   for (uint64_t c = ro[0]; c < ro[num_rows]; ++c)
     decoded += col.dict.token_len(col.codes[c]);
   return 3 + VarintBytes(num_rows) + VarintBytes(num_codes) + VarintBytes(decoded) +
-         RowLocatorBytes(ro, num_rows) +
+         CountsAndIndexBytes(ro, num_rows) +
          SectionBytes(num_codes, CodeWidth(col.dict.num_tokens()));
 }
 
@@ -349,7 +349,7 @@ std::vector<uint8_t> EncodePage(const CompactDictionary& dict, const uint16_t* c
   CheckDictionary(dict);
   if (num_rows > kMaxPageRows) Bad("page has too many rows");
   const uint32_t* ro = row_offsets;
-  const LocatorWidths w = WidthsFor(ro, num_rows);
+  const CountAndIndexWidths w = WidthsFor(ro, num_rows);
   const size_t ntok = dict.num_tokens();
   const size_t code_bits = CodeWidth(ntok);
   uint64_t decoded = 0;
@@ -433,7 +433,7 @@ size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t pag
   // every code against the dictionary and the output bound as it goes, and records
   // where each code's bytes start, which gives each value's offset at its first code.
   const std::unique_ptr<uint32_t[]> ends(new uint32_t[v.num_rows]);
-  CheckCountsAndIndex(v, ends.get());
+  ReadCountsAndIndex(v, ends.get());
   std::unique_ptr<uint32_t[]> before(new uint32_t[v.num_codes + 1]);
   const size_t w =
       CodeStream(v).DecodeAllRecording(dict, out, out_capacity, before.get());
@@ -446,21 +446,21 @@ size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t pag
   return w;
 }
 
-void CheckRowLocator(PageView* v) {
-  CheckCountsAndIndex(*v, nullptr);
-  v->row_locator_checked = true;
+void CheckCountsAndIndex(PageView* v) {
+  ReadCountsAndIndex(*v, nullptr);
+  v->counts_and_index_checked = true;
 }
 
 size_t DecodeRow(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
                  size_t row, uint8_t* out, size_t out_capacity) {
   PageView v = ParsePage(page, page_size, dict.num_tokens());
-  CheckRowLocator(&v);
+  CheckCountsAndIndex(&v);
   return DecodeRow(dict, v, row, out, out_capacity);
 }
 
 size_t DecodeRow(const StridedDictionary& dict, const PageView& v, size_t row,
                  uint8_t* out, size_t out_capacity) {
-  if (!v.row_locator_checked) Bad("page row locator was not checked");
+  if (!v.counts_and_index_checked) Bad("page code counts and row index were not checked");
   if (v.code_bits != CodeWidth(dict.num_tokens()))
     Bad("dictionary does not match the page");
   if (row >= v.num_rows) Bad("page row is out of range");

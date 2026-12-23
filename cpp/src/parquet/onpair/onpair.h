@@ -227,8 +227,8 @@ uint8_t CodeWidth(size_t num_tokens);
 
 /// Stored bytes of the column as one dictionary page and one data page in the format
 /// of OnPairFormat.md, their headers included and Parquet's page headers not. Cutting
-/// the column into more pages adds a header and some row-locator bytes per page,
-/// about the same for every budget candidate.
+/// the column into more pages adds a header and some code-count and row-index bytes per
+/// page, about the same for every budget candidate.
 PARQUET_EXPORT
 uint64_t ChunkStoredBytes(const Column& col);
 

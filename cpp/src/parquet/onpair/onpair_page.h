@@ -92,8 +92,8 @@ struct PageView {
   /// Codes the decoder reads in place; the few after them, whose four-byte read
   /// window would pass the end of the page, it decodes from a short copy.
   uint64_t direct_codes = 0;
-  /// Set by CheckRowLocator once the counts and the row index agree.
-  bool row_locator_checked = false;
+  /// Set by CheckCountsAndIndex once the counts and the row index agree.
+  bool counts_and_index_checked = false;
 };
 
 /// Parse a data page body and check its header and section sizes against each other
@@ -118,9 +118,9 @@ size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t pag
 /// A reader of single rows does this once per page, then reads any row through
 /// DecodeRow without walking the page again.
 PARQUET_EXPORT
-void CheckRowLocator(PageView* v);
+void CheckCountsAndIndex(PageView* v);
 
-/// Decode one row of a page checked by CheckRowLocator, without the rows before it:
+/// Decode one row of a page checked by CheckCountsAndIndex, without the rows before it:
 /// one index entry, at most 63 code counts and the row's own codes, which are checked
 /// against the dictionary as they are decoded. `out_capacity` must hold the row's codes
 /// at kMaxTokenSize bytes each plus kDecodePadding. Returns the row's byte length.

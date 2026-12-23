@@ -340,7 +340,7 @@ TEST_F(OnPairPageReaderTest, RowReadRejectsWrongIndexEntry) {
                ParquetException);
 }
 
-TEST_F(OnPairPageReaderTest, RowReadRejectsPageWithUncheckedRowLocator) {
+TEST_F(OnPairPageReaderTest, RowReadRejectsUncheckedPage) {
   const PageView unchecked = ParsePage(page_.data.get(), page_.size, view_.num_tokens());
   EXPECT_THROW(DecodeRow(view_, unchecked, 0, out_.data(), out_.size()),
                ParquetException);
@@ -402,7 +402,7 @@ TEST(OnPairPage, DecodesCommittedFixtures) {
     for (size_t k = 0; ReadFile(base + ".page" + std::to_string(k), &bytes); ++k) {
       const Exact page(bytes);
       PageView v = ParsePage(page.data.get(), page.size, view.num_tokens());
-      CheckRowLocator(&v);
+      CheckCountsAndIndex(&v);
       std::vector<uint8_t> out(v.decoded_bytes + kDecodePadding);
       std::vector<int32_t> offsets(v.num_rows + 1);
       DecodePage(view, page.data.get(), page.size, out.data(), out.size(),

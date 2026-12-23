@@ -18,9 +18,9 @@
 // libFuzzer target for the OnPair readers. An input is a dictionary page and a data
 // page: two bytes giving the dictionary's size, little-endian, the dictionary, then
 // the page. Each is copied into a heap block of exactly its size, so a read past
-// either is caught by AddressSanitizer. The dictionary is parsed, the page's row
-// locator checked, its first, middle and last values read alone and the page decoded
-// whole; a malformed input must throw ParquetException and nothing else.
+// either is caught by AddressSanitizer. The dictionary is parsed, the page's code
+// counts and row index checked, its first, middle and last values read alone and the
+// page decoded whole; a malformed input must throw ParquetException and nothing else.
 //
 // Seeds: parquet-onpair-generate-fuzz-corpus writes the test chunks in this layout.
 
@@ -63,7 +63,7 @@ void Run(const uint8_t* data, size_t size) {
   const size_t row_cap =
       static_cast<size_t>(v.num_codes) * op::kMaxTokenSize + op::kDecodePadding;
   std::vector<uint8_t> row(row_cap);
-  op::CheckRowLocator(&v);
+  op::CheckCountsAndIndex(&v);
   for (uint64_t r : {uint64_t{0}, v.num_rows / 2, v.num_rows - 1}) {
     if (r >= v.num_rows) continue;
     try {

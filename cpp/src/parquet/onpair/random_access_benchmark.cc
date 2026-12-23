@@ -195,7 +195,7 @@ Packed Pack(const std::vector<uint64_t>& vals) {
 
 // Per-row lengths within a page plus the offset of every kIndexStride-th row: how
 // FSST pages find a row without decoding the rows before it.
-struct RowLocator {
+struct LengthsAndIndex {
   Packed lengths;
   Packed index;
 
@@ -210,14 +210,14 @@ struct RowLocator {
   }
 };
 
-RowLocator MakeLocator(const std::vector<uint64_t>& lengths) {
+LengthsAndIndex MakeLengthsAndIndex(const std::vector<uint64_t>& lengths) {
   std::vector<uint64_t> index;
   uint64_t offset = 0;
   for (size_t i = 0; i < lengths.size(); ++i) {
     if (i % kIndexStride == 0) index.push_back(offset);
     offset += lengths[i];
   }
-  return RowLocator{Pack(lengths), Pack(index)};
+  return LengthsAndIndex{Pack(lengths), Pack(index)};
 }
 
 // Rows of `rows` (ascending) that fall in page p: [begin, end) into `rows`.
@@ -474,7 +474,7 @@ class FsstCodec : public PagedCodec {
       page.stream.assign(begin, begin + bytes);
       page.stream.resize(bytes + 8, 0);  // fsst_decompress reads ahead
       page.stream_bytes = bytes;
-      page.locator = MakeLocator(lengths);
+      page.lengths_and_index = MakeLengthsAndIndex(lengths);
       pages_data_.push_back(std::move(page));
     }
   }
@@ -483,7 +483,7 @@ class FsstCodec : public PagedCodec {
     // Each page also stores the bit widths of its lengths and of its index, a byte each.
     size_t total = table_.size() + kPageHeaderBytes;
     for (const Page& p : pages_data_) {
-      total += p.stream_bytes + p.locator.StoredBytes() + 2 + kPageHeaderBytes;
+      total += p.stream_bytes + p.lengths_and_index.StoredBytes() + 2 + kPageHeaderBytes;
     }
     return total;
   }
@@ -503,7 +503,8 @@ class FsstCodec : public PagedCodec {
     for (size_t k = 0; k < n; ++k) {
       const size_t p = pages_->PageOf(rows[k]);
       const Page& page = pages_data_[p];
-      const auto [offset, len] = page.locator.Locate(rows[k] - pages_->first[p]);
+      const auto [offset, len] =
+          page.lengths_and_index.Locate(rows[k] - pages_->first[p]);
       w += fsst_decompress(&decoder_, len, page.stream.data() + offset, cap - w, out + w);
     }
     return w;
@@ -513,7 +514,7 @@ class FsstCodec : public PagedCodec {
   struct Page {
     std::vector<uint8_t> stream;
     size_t stream_bytes = 0;
-    RowLocator locator;
+    LengthsAndIndex lengths_and_index;
   };
 
   const Pages* pages_ = nullptr;
@@ -583,7 +584,7 @@ class OnPairCodec : public PagedCodec {
     views_.clear();
     for (const auto& p : pages_data_) {
       views_.push_back(op::ParsePage(p.data(), p.size(), view_.num_tokens()));
-      op::CheckRowLocator(&views_.back());
+      op::CheckCountsAndIndex(&views_.back());
     }
   }
 
