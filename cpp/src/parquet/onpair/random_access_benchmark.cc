@@ -538,7 +538,7 @@ class OnPairCodec : public PagedCodec {
     op::Column col;
     if (auto_budget_) {
       op::BudgetSearchOptions opts;
-      opts.base.threshold_fraction = cfg_.threshold_fraction;
+      opts.base.sample_fraction = cfg_.sample_fraction;
       opts.base.seed = cfg_.seed;
       op::SelectionReport report;
       col = op::CompressAuto(c.bytes.data(), c.raw_bytes(), c.offsets.data(), c.n_rows(),
@@ -953,7 +953,7 @@ int main(int argc, char** argv) {
     const Corpus& c = *corpora.back();
     all_pages.push_back(std::make_unique<Pages>(SplitPages(c)));
     const Pages& pages = *all_pages.back();
-    const double threshold = ThresholdFor(c.name);
+    const double threshold = SampleFractionFor(c.name);
     Emit(c.name, "-", "rows", static_cast<double>(c.n_rows()));
     Emit(c.name, "-", "raw_bytes", static_cast<double>(c.raw_bytes()));
     Emit(c.name, "-", "pages", static_cast<double>(pages.count()));

@@ -56,12 +56,12 @@ void ValidateConfig(const Config& cfg) {
   if (cfg.max_dict_bits < 8 || cfg.max_dict_bits > 16) {
     throw ParquetException("OnPair dictionary width must be between 8 and 16 bits");
   }
-  if (!std::isfinite(cfg.threshold_fraction) || cfg.threshold_fraction <= 0.0 ||
-      cfg.threshold_fraction > 1.0) {
+  if (!std::isfinite(cfg.sample_fraction) || cfg.sample_fraction <= 0.0 ||
+      cfg.sample_fraction > 1.0) {
     throw ParquetException("OnPair threshold fraction must be in (0, 1]");
   }
   if (cfg.max_training_bytes == 0) {
-    throw ParquetException("OnPair training needs a positive byte budget");
+    throw ParquetException("OnPair training needs a positive byte limit");
   }
 }
 
@@ -351,7 +351,7 @@ class LongestPrefixMatcher {
   /// Empty matcher pre-loaded with the 256 single-byte tokens (ids 0..255). With
   /// `capped`, a group of long tokens sharing their first 8 bytes holds at most
   /// kPromoteThreshold of them: see HasRoom.
-  static LongestPrefixMatcher New(bool capped) {
+  static LongestPrefixMatcher Make(bool capped) {
     LongestPrefixMatcher m;
     m.capped_ = capped;
     for (uint16_t i = 0; i <= 255; ++i) {
@@ -365,8 +365,8 @@ class LongestPrefixMatcher {
   /// The ids are positions in `lits`, not the byte values themselves, so
   /// FindLongestMatch's fallback would report a wrong id rather than report
   /// nothing. Callers must seed every byte the data contains; ChooseLiterals does.
-  static LongestPrefixMatcher NewWithLiterals(const std::vector<uint8_t>& lits,
-                                              bool capped) {
+  static LongestPrefixMatcher MakeWithLiterals(const std::vector<uint8_t>& lits,
+                                               bool capped) {
     LongestPrefixMatcher m;
     m.capped_ = capped;
     for (size_t i = 0; i < lits.size(); ++i) {
@@ -595,29 +595,29 @@ class LongestPrefixMatcher {
 };
 
 // The pair count a merge needs. At every check it rises when entries arrive more
-// than twice as fast as the remaining byte budget can sustain until the dictionary
+// than twice as fast as the remaining scan limit can sustain until the dictionary
 // is full, and falls when they arrive at less than half that rate.
 
 class DynamicThresholdController {
  public:
-  DynamicThresholdController(size_t capacity, uint64_t scan_budget)
+  DynamicThresholdController(size_t capacity, uint64_t scan_limit)
       : capacity_(capacity),
-        scan_budget_(static_cast<size_t>(scan_budget)),
+        scan_limit_(static_cast<size_t>(scan_limit)),
         check_interval_(std::max<size_t>(capacity / 128, 64)),
         next_checkpoint_(check_interval_) {}
 
-  uint8_t get() const { return threshold_; }
-  bool budget_exhausted() const { return bytes_scanned_ > scan_budget_; }
-  void on_bytes_scanned(size_t n) { bytes_scanned_ += n; }
+  uint8_t threshold() const { return threshold_; }
+  bool scan_limit_reached() const { return bytes_scanned_ > scan_limit_; }
+  void AddScannedBytes(size_t n) { bytes_scanned_ += n; }
 
-  void on_entry_created() {
+  void OnEntryCreated() {
     ++entries_created_;
     if (entries_created_ >= next_checkpoint_) Rebalance();
   }
 
  private:
   size_t capacity_;
-  size_t scan_budget_;
+  size_t scan_limit_;
   size_t check_interval_;
   uint8_t threshold_ = 2;
   size_t entries_created_ = 0;
@@ -632,7 +632,7 @@ class DynamicThresholdController {
     double recent_rate =
         delta_b > 0 ? static_cast<double>(delta_e) / static_cast<double>(delta_b) : 1e9;
     size_t e_rem = capacity_ > entries_created_ ? capacity_ - entries_created_ : 1;
-    size_t b_rem = scan_budget_ > bytes_scanned_ ? scan_budget_ - bytes_scanned_ : 1;
+    size_t b_rem = scan_limit_ > bytes_scanned_ ? scan_limit_ - bytes_scanned_ : 1;
     double target_rate = static_cast<double>(e_rem) / static_cast<double>(b_rem);
     double ratio = target_rate > 0.0 ? recent_rate / target_rate : 1e9;
 
@@ -732,23 +732,23 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
   }
   LongestPrefixMatcher lpm =
       cfg.prune_absent_literals
-          ? LongestPrefixMatcher::NewWithLiterals(lits, !cfg.long_token_trie)
-          : LongestPrefixMatcher::New(!cfg.long_token_trie);
+          ? LongestPrefixMatcher::MakeWithLiterals(lits, !cfg.long_token_trie)
+          : LongestPrefixMatcher::Make(!cfg.long_token_trie);
 
   size_t capacity = dict_capacity - lits.size();
   DynamicThresholdController ctrl(
       capacity,
-      std::min<uint64_t>(static_cast<uint64_t>(static_cast<double>(total_bytes) *
-                                               cfg.threshold_fraction),
-                         cfg.max_training_bytes));
-  uint8_t threshold = ctrl.get();
+      std::min<uint64_t>(
+          static_cast<uint64_t>(static_cast<double>(total_bytes) * cfg.sample_fraction),
+          cfg.max_training_bytes));
+  uint8_t threshold = ctrl.threshold();
 
   std::vector<uint32_t> order(n);
   std::iota(order.begin(), order.end(), 0u);
   // Training reads rows in a seeded Fisher-Yates order, so a column sorted on some
   // key is sampled evenly. Fisher-Yates fixes position i at its i-th swap, so
   // shuffling only the rows training reads gives the same order as shuffling them
-  // all: shuffle a little past threshold_fraction of the rows up front, and one more
+  // all: shuffle a little past sample_fraction of the rows up front, and one more
   // row whenever training reads past them.
   uint64_t shuffle_state = cfg.seed;
   size_t shuffled = 0;
@@ -759,20 +759,19 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
       std::swap(order[shuffled], order[j]);
     }
   };
-  shuffle_to(
-      std::min(n, static_cast<size_t>(static_cast<double>(n) *
-                                      std::min(1.0, cfg.threshold_fraction * 1.1)) +
-                      1024));
+  shuffle_to(std::min(n, static_cast<size_t>(static_cast<double>(n) *
+                                             std::min(1.0, cfg.sample_fraction * 1.1)) +
+                             1024));
 
   FlatFreqMap freq;
 
   // 256 literals fill an 8-bit budget on their own. The size check after each insert
   // tests for equality and would not catch that.
   bool full_dictionary = capacity == 0;
-  bool budget_exhausted = false;
+  bool scan_limit_reached = false;
 
   for (size_t sample = 0; sample < n; ++sample) {
-    if (full_dictionary || budget_exhausted) break;
+    if (full_dictionary || scan_limit_reached) break;
     shuffle_to(sample + 1);
     const uint32_t idx = order[sample];
 
@@ -785,17 +784,17 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
     auto [prev_id, prev_len] = lpm.FindLongestMatch(str, len);
     size_t pos = prev_len;
 
-    ctrl.on_bytes_scanned(prev_len);
-    if (ctrl.budget_exhausted()) {
-      budget_exhausted = true;
+    ctrl.AddScannedBytes(prev_len);
+    if (ctrl.scan_limit_reached()) {
+      scan_limit_reached = true;
       break;
     }
 
     while (pos < len) {
       auto [curr_id, curr_len] = lpm.FindLongestMatch(str + pos, len - pos);
-      ctrl.on_bytes_scanned(curr_len);
-      if (ctrl.budget_exhausted()) {
-        budget_exhausted = true;
+      ctrl.AddScannedBytes(curr_len);
+      if (ctrl.scan_limit_reached()) {
+        scan_limit_reached = true;
         break;
       }
 
@@ -814,8 +813,8 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
             full_dictionary = true;
             break;
           }
-          ctrl.on_entry_created();
-          threshold = ctrl.get();
+          ctrl.OnEntryCreated();
+          threshold = ctrl.threshold();
 
           freq.Reset(key);
           prev_id = new_id;
@@ -1455,8 +1454,8 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
                     size_t num_rows, const BudgetSearchOptions& opts,
                     SelectionReport* report) {
   ValidateRows(bytes, bytes_len, offsets, num_rows);
-  if (!std::isfinite(opts.base.threshold_fraction) ||
-      opts.base.threshold_fraction <= 0.0 || opts.base.threshold_fraction > 1.0) {
+  if (!std::isfinite(opts.base.sample_fraction) || opts.base.sample_fraction <= 0.0 ||
+      opts.base.sample_fraction > 1.0) {
     throw ParquetException("OnPair threshold fraction must be in (0, 1]");
   }
   if (opts.budgets.empty()) {

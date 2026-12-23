@@ -170,7 +170,7 @@ TEST_P(OnPairRoundTripTest, DecodesWholeAndByRow) {
   const Rows rows(values);
   Config config;
   config.max_dict_bits = std::get<1>(GetParam());
-  config.threshold_fraction = 0.5;
+  config.sample_fraction = 0.5;
   const Column col = test::Compress(rows, config);
 
   ASSERT_EQ(DecodeColumn(col), AsString(rows.bytes));
@@ -219,14 +219,14 @@ TEST(OnPairCompress, RejectsOffsetsPastTheBytes) {
 }
 
 TEST(OnPairCompress, RejectsZeroTrainingByteLimit) {
-  Config config = Config::Dict16();
+  Config config = Config{.max_dict_bits = 16};
   config.max_training_bytes = 0;
   EXPECT_THROW(test::Compress(Rows(SyntheticUrls(20000)), config), ParquetException);
 }
 
 TEST(OnPairCompress, TrainingByteLimitTrainsFewerTokens) {
   const Rows rows(SyntheticUrls(20000));
-  Config config = Config::Dict16();
+  Config config = Config{.max_dict_bits = 16};
   const size_t unlimited = test::Compress(rows, config).dict.num_tokens();
   config.max_training_bytes = 2000;
   const Column col = test::Compress(rows, config);
@@ -244,7 +244,7 @@ TEST(OnPairCompress, LongTokenTrieLiftsThePerPrefixCap) {
   }
   size_t most[2] = {0, 0};
   for (bool trie : {false, true}) {
-    Config config = Config::Dict16();
+    Config config = Config{.max_dict_bits = 16};
     config.long_token_trie = trie;
     const Column col = test::Compress(rows, config);
     std::map<std::string, size_t> per_prefix;
@@ -647,7 +647,7 @@ Rows TailRows() {
 }
 
 TEST(OnPairDictionaryTokenizer, CodesBytesTrainingNeverSaw) {
-  Config config = Config::Dict12();
+  Config config = Config{};
   config.prune_unused_tokens = true;
   config.prune_keeps_literals = true;
   const Column trained = test::Compress(HeadRows(), config);
@@ -661,7 +661,7 @@ TEST(OnPairDictionaryTokenizer, CodesBytesTrainingNeverSaw) {
 }
 
 TEST(OnPairDictionaryTokenizer, RejectsByteMissingFromTheDictionary) {
-  Config config = Config::Dict12();
+  Config config = Config{};
   config.prune_unused_tokens = true;
   config.prune_absent_literals = true;
   const Column trained = test::Compress(HeadRows(), config);

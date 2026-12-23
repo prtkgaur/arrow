@@ -53,7 +53,7 @@ struct Config {
   /// and leave no code for a pair.
   uint8_t max_dict_bits = 12;
   /// Fraction of the column's bytes training reads, in (0, 1].
-  double threshold_fraction = 0.15;
+  double sample_fraction = 0.15;
   /// Seed of the training-sample shuffle.
   uint64_t seed = 42;
   /// Start the dictionary with only the byte values the column contains, instead of
@@ -71,17 +71,14 @@ struct Config {
   /// does; columns with many long tokens sharing a prefix then store larger and train
   /// slower. Matching against a finished dictionary finds every token either way.
   bool long_token_trie = true;
-  /// Upper bound on the bytes training reads, whatever threshold_fraction allows, so
+  /// Upper bound on the bytes training reads, whatever sample_fraction allows, so
   /// that training time is bounded on a large chunk. With the default
-  /// threshold_fraction it applies only to chunks above about 427 MiB.
+  /// sample_fraction it applies only to chunks above about 427 MiB.
   uint64_t max_training_bytes = uint64_t{64} << 20;
   /// Pruning keeps every single-byte token, used or not, so the dictionary can still
   /// tokenize any input. This is for a dictionary trained on part of a column that
   /// will code the rest; train it with prune_absent_literals unset.
   bool prune_keeps_literals = false;
-
-  static Config Dict12() { return Config{12, 0.15, 42}; }
-  static Config Dict16() { return Config{16, 0.15, 42}; }
 };
 
 /// The token table a code stream indexes into: Arrow-binary layout (flat bytes +
@@ -237,8 +234,7 @@ struct BudgetSearchOptions {
 
   /// Everything except the budget, which is set for each candidate. Candidates are
   /// measured after pruning, as they are stored.
-  Config base = Config{/*max_dict_bits=*/12, /*threshold_fraction=*/0.15, /*seed=*/42,
-                       /*prune_absent_literals=*/true, /*prune_unused_tokens=*/true};
+  Config base = Config{.prune_absent_literals = true, .prune_unused_tokens = true};
 };
 
 /// The candidates and the choice, for logging and tests.

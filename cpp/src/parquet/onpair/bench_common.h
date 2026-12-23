@@ -121,7 +121,7 @@ struct Measured {
 
 // TPC-H columns train with a 0.2 sample fraction; the URL corpus with 0.5
 // (matching the Rust harness).
-inline double ThresholdFor(const std::string& name) {
+inline double SampleFractionFor(const std::string& name) {
   return name.rfind("tpch_", 0) == 0 ? 0.2 : 0.5;
 }
 
