@@ -946,8 +946,6 @@ class ColumnReaderImplBase {
     return total_levels_length;
   }
 
-  // Get a decoder object for this page or create a new decoder if this is the
-  // first page with this encoding.
   // An ONPAIR dictionary page holds the chunk's tokens; the data pages that follow
   // decode through the decoder it builds.
   void ConfigureOnPairDictionary(const DictionaryPage* page) {
@@ -962,6 +960,8 @@ class ColumnReaderImplBase {
     }
   }
 
+  // Get a decoder object for this page or create a new decoder if this is the
+  // first page with this encoding.
   void InitializeDataDecoder(const DataPage& page, int64_t levels_byte_size) {
     const uint8_t* buffer = page.data() + levels_byte_size;
     const int64_t data_size = page.size() - levels_byte_size;

@@ -1959,11 +1959,9 @@ class FsstEncoder : public EncoderImpl, virtual public TypedEncoder<ByteArrayTyp
 // ----------------------------------------------------------------------
 // ONPAIR encoder
 //
-// Holds the chunk's first values for training, until the column writer sees what it
-// and the encoder hold reach OnPairHoldLimit() bytes, and records where each page ends:
-// while holding, FlushValues returns no bytes, and the column writer asks for the held
-// pages through OnPairChunkEncoder once the dictionary is trained. After that each page
-// is coded as FlushValues cuts it. The held copy counts against the writer's memory pool.
+// See onpair_encoding_internal.h for how values are held until training. While
+// holding, FlushValues returns no bytes. The held copy is allocated from the writer's
+// memory pool.
 
 std::atomic<int64_t> g_onpair_hold_limit{int64_t{64} << 20};
 // Set only by SetOnPairWidthsForTesting, before encoders are made.

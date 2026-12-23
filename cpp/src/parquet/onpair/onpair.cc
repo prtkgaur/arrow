@@ -29,10 +29,8 @@
 #include <stdexcept>
 #include <utility>
 
-// The decode loop stores exactly one token's length per iteration when a
-// predicated store is available, which removes the fixed over-copy entirely. This
-// is a compile-time guard on purpose: the portable path below is byte-identical
-// and only slower, so a build without SVE loses speed and nothing else.
+// With SVE the decode loops store exactly each token's length, instead of a
+// fixed-width copy. The portable loops produce the same bytes.
 #if defined(__ARM_FEATURE_SVE) && defined(__BYTE_ORDER__) && \
     __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #  define ONPAIR_SVE 1
@@ -131,8 +129,6 @@ size_t RequiredOutputSize(size_t decoded_size) {
   return decoded_size == 0 ? 0 : decoded_size + kDecodePadding;
 }
 
-// Little-endian packing helpers
-
 /// Pack the low min(len, data_len, 8) bytes of `data` into a little-endian u64;
 /// higher bytes read as zero.
 inline uint64_t LoadLeU64(const uint8_t* data, size_t data_len, size_t len) {
@@ -157,15 +153,10 @@ inline size_t MatchingLowBytes(uint64_t x) {
   return x == 0 ? 8 : (static_cast<size_t>(__builtin_ctzll(x)) >> 3);
 }
 
-// Flat u64 -> u32 hash table
-//
-// The tokenizer probes its lookup tables several times per token, so probe cost
-// dominates encode time. std::unordered_map is the wrong shape for that: the
-// bucket array load and the node load are dependent, so every miss costs two
-// serialized cache misses, and at tens of thousands of tokens neither fits in
-// cache. Open addressing with the key and value in one 16-byte slot makes the
-// common case a single load. Insert order still decides which of two equal keys
-// wins, so swapping this in cannot change the tokenization.
+// An open-addressing map from u64 to u32, with the key and value in one 16-byte
+// slot. The tokenizer probes several times per token; a std::unordered_map probe
+// is two dependent loads, bucket then node, and neither stays in cache at tens of
+// thousands of tokens.
 
 constexpr uint32_t kFlatEmpty = ~uint32_t{0};
 
@@ -240,13 +231,9 @@ class FlatU64Map {
   size_t size_ = 0;
 };
 
-// Flat pair-frequency counter for the training loop
-//
-// The trainer touches this once per token boundary, so it sits on the same hot
-// path as the matcher and wants the same treatment. Deleting a promoted pair is a
-// reset to zero rather than a real erase: a caller cannot tell an absent key from
-// a zero count, so the two are equivalent, and it keeps linear probing free of
-// tombstones (promotions are also rare - at most one per dictionary entry).
+// Training's count of each adjacent token pair, open-addressed like FlatU64Map.
+// Reset sets a count to zero instead of erasing the key, so probing never meets a
+// tombstone; a zero count and an absent key behave the same.
 
 inline uint32_t MixU32(uint32_t x) {
   x ^= x >> 16;
@@ -320,28 +307,19 @@ class FlatFreqMap {
   size_t size_ = 0;
 };
 
-// Longest-prefix matcher
-// Two-tier index per the paper (sec 3.4.1): a hash map for tokens <=8 bytes, and
-// 8-byte-prefix buckets (suffixes sorted descending) for 9..16-byte tokens.
-// DEVIATION FROM PAPER (D3): the paper's OnPair16 caps each long bucket at 128
-// suffixes (sec 3.4.4, dropping extras); this port instead promotes an over-full
-// bucket to a trie (PROMOTE_THRESHOLD), keeping all suffixes. Also, the paper's
-// static parsing phase (sec 3.4.3) finalizes long-pattern lookup with a minimal
-// perfect hash; this port keeps an ordinary hash table (the paper notes the
-// perfect-hash path is Rust-only). Encode-time behavior only.
-
-// Prefix filter
+// The longest-prefix matcher follows the paper's section 3.4.1: a hash map per
+// length for tokens of up to 8 bytes, and for longer tokens a bucket per 8-byte
+// prefix holding the suffixes longest first. The paper caps a bucket at 128
+// suffixes (section 3.4.4); with Config::long_token_trie a bucket that passes
+// kPromoteThreshold becomes a trie instead. The paper's final lookup uses a minimal
+// perfect hash (section 3.4.3); this uses the same hash maps as training.
 //
-// One byte per possible two-byte prefix of the data: bit (len-1) is set when some
-// token of exactly `len` bytes (2..kBucketPrefixLen) starts with those two bytes,
-// and bit 0 when some token longer than kBucketPrefixLen does. Length 1 is left
-// out, since a single-byte match always exists and is probed anyway. Packing the
-// eight live bits into a byte rather than a u16 halves the table to 64 KB.
-//
-// Folding the prefix into fewer slots would stay correct - the filter only ever
-// SKIPS work, so a collision costs a wasted probe and can never change the answer
-// - but measurably loses: at 16 KB and below the index arithmetic costs more than
-// the smaller footprint saves, because the live prefix set is already small.
+// The prefix filter has one byte per two-byte prefix: bit (len - 1) is set when some
+// token of exactly `len` bytes, 2 to kBucketPrefixLen, starts with those two bytes,
+// and bit 0 when some longer token does. Length 1 needs no bit, since every byte has
+// a single-byte token. The filter only skips probes, so a smaller table indexed by a
+// hash of the prefix would also be correct; it measured slower, because the index
+// arithmetic costs more than the smaller table saves.
 
 constexpr size_t kPrefixSlots = size_t{1} << 16;
 constexpr uint8_t kMaskLongBit = 1;
@@ -519,12 +497,9 @@ class LongestPrefixMatcher {
     }
     Bucket& b = buckets_[bi];
     if (b.trie_root < 0) {
-      // Keep descending-by-length order so the first linear match is longest. The
-      // bucket is already ordered, so place the new entry rather than re-sorting
-      // the whole thing on every insert - this runs inside the training loop.
-      // Two entries can only share a length if they also share a suffix, i.e. if
-      // the same token bytes were inserted twice, so where equal lengths land
-      // relative to each other is not observable.
+      // Keep the entries longest first, so SearchLinear's first match is the
+      // longest. Two entries of one length both match only if they hold the same
+      // bytes, so their order among themselves does not matter.
       LongEntry e{suffix, static_cast<uint8_t>(slen), id};
       auto by_len_desc = [](const LongEntry& a, const LongEntry& c) {
         return a.slen > c.slen;
@@ -613,7 +588,9 @@ class LongestPrefixMatcher {
   }
 };
 
-// Merge-threshold controller - DEVIATION FROM PAPER (D1; see onpair.h)
+// The pair count a merge needs. At every check it rises when entries arrive more
+// than twice as fast as the remaining byte budget can sustain until the dictionary
+// is full, and falls when they arrive at less than half that rate.
 
 class DynamicThresholdController {
  public:
@@ -664,16 +641,12 @@ class DynamicThresholdController {
   }
 };
 
-// Seeded PRNG for training-sample shuffle - DEVIATION FROM PAPER (D4)
-
 inline uint64_t SplitMix64(uint64_t* state) {
   uint64_t z = (*state += 0x9E3779B97F4A7C15ull);
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
   z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
   return z ^ (z >> 31);
 }
-
-// Dictionary finalization
 
 /// Sort tokens bytewise-lexicographically, returning fresh (bytes, offsets).
 void SortTokens(const std::vector<uint8_t>& bytes, const std::vector<uint32_t>& offsets,
@@ -708,19 +681,14 @@ void PadRaw(std::vector<uint8_t>* bytes, const std::vector<uint32_t>& offsets) {
   if (bytes->size() < need) bytes->resize(need, 0);
 }
 
-// Dictionary construction / training (paper sec 3.2)
-
 struct TrainResult {
   CompactDictionary dict;
   LongestPrefixMatcher lpm;
 };
 
-/// The single-byte tokens to seed: the byte values the column actually contains.
-///
-/// An absent byte costs a code for nothing, and at a narrow budget those codes are
-/// the whole game. This set never overflows the budget -- there are at most 256 byte
-/// values and the narrowest budget holds exactly 256 codes -- so no occurring byte
-/// ever goes without a token and the tokenizer stays total with no escape code.
+/// The byte values the column contains, which become its single-byte tokens. There
+/// are at most 256 and the narrowest budget holds 256 codes, so every byte that
+/// occurs gets a token.
 std::vector<uint8_t> ChooseLiterals(const uint8_t* data, size_t total_bytes,
                                     size_t budget) {
   bool present[256] = {};
@@ -735,6 +703,7 @@ std::vector<uint8_t> ChooseLiterals(const uint8_t* data, size_t total_bytes,
   return lits;
 }
 
+// Training follows the paper's section 3.2.
 TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
                   const Config& cfg, EncodeProfile* profile) {
   using Clock = std::chrono::steady_clock;
@@ -775,21 +744,11 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
 
   std::vector<uint32_t> order(n);
   std::iota(order.begin(), order.end(), 0u);
-  // Full Fisher-Yates shuffle of the entire training order (D4 in onpair.h). The
-  // dynamic byte budget still stops scanning well before the end, so only a
-  // sample is trained on - but drawing that sample from a *full* shuffle avoids
-  // skew on sequentially-ordered columns. (The Rust reference crate partial-shuffles
-  // only ~0.3n rows and leaves them in the slice's TAIL while the trainer reads from
-  // the head, so on ordered data like Customer#000... it trains mostly on
-  // low-numbered rows and builds a skewed dictionary. This port already shuffles
-  // into the head; a full shuffle matches the reference C++ std::shuffle over all
-  // rows and removes any doubt.)
-  //
-  // Fisher-Yates fixes position i at its i-th swap, so shuffling only the rows
-  // training reads gives the same sample as shuffling all of them. The budget stops
-  // training after about threshold_fraction of the bytes, so shuffle a little past
-  // that share of the rows up front and extend one swap at a time if training reads
-  // further.
+  // Training reads rows in a seeded Fisher-Yates order, so a column sorted on some
+  // key is sampled evenly. Fisher-Yates fixes position i at its i-th swap, so
+  // shuffling only the rows training reads gives the same order as shuffling them
+  // all: shuffle a little past threshold_fraction of the rows up front, and one more
+  // row whenever training reads past them.
   uint64_t shuffle_state = cfg.seed;
   size_t shuffled = 0;
   auto shuffle_to = [&](size_t k) {
@@ -806,9 +765,8 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
 
   FlatFreqMap freq;
 
-  // The literals can fill the budget outright -- 256 of them at an 8-bit budget --
-  // in which case the check inside the loop is already true and would let the first
-  // insert overrun.
+  // 256 literals fill an 8-bit budget on their own. The size check after each insert
+  // tests for equality and would not catch that.
   bool full_dictionary = capacity == 0;
   bool budget_exhausted = false;
 
@@ -889,7 +847,7 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
   return TrainResult{std::move(dict), std::move(final_lpm)};
 }
 
-// Parsing: greedy longest-prefix tokenization (paper sec 3.3)
+// Greedy longest-prefix tokenization, the paper's section 3.3.
 
 void EncodeStrings(const uint8_t* data, const uint32_t* offsets, size_t n,
                    const LongestPrefixMatcher& lpm, std::vector<uint16_t>* codes,
@@ -909,8 +867,6 @@ void EncodeStrings(const uint8_t* data, const uint32_t* offsets, size_t n,
 }
 
 }  // namespace
-
-// Public API
 
 Column Compress(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
                 size_t num_rows, const Config& cfg, EncodeProfile* profile) {
@@ -1067,9 +1023,9 @@ void StridedDictionary::Build(const CompactDictionary& dict) {
   lens.assign(entries, 0);
   token_count = ntokens;
   for (size_t t = 0; t < ntokens; ++t) {
-    // Tokens are capped at kMaxTokenSize == kStride by training, so a token fills
-    // at most its own slot and a length always fits in a byte. The zero-fill above
-    // is what makes the unused tail of a slot well-defined for a fixed-width read.
+    // ValidateDictionary caps tokens at kMaxTokenSize == kStride, so a token fits its
+    // slot and its length fits a byte. The zero fill above defines the bytes a
+    // fixed-width read takes from the rest of the slot.
     const size_t len = dict.offsets[t + 1] - dict.offsets[t];
     std::memcpy(slots + t * kStride, dict.bytes.data() + dict.offsets[t], len);
     lens[t] = static_cast<uint8_t>(len);
@@ -1079,8 +1035,8 @@ void StridedDictionary::Build(const CompactDictionary& dict) {
 
 namespace {
 
-// Shared body of DecompressInto over the strided view, parameterised on the copy
-// width for the same reason the packed kernels are. See max_token_len.
+// Copies kCopy bytes per token, kCopy >= max_token_len, and advances by the token's
+// length.
 template <size_t kCopy>
 size_t DecompressIntoStrided(const StridedDictionary& dict, const Column& col,
                              uint8_t* out) {
@@ -1095,9 +1051,8 @@ size_t DecompressIntoStrided(const StridedDictionary& dict, const Column& col,
 }
 
 #if defined(ONPAIR_SVE)
-// As above, storing exactly the token's length. One predicate serves both sides:
-// the load cannot read past the slot and the store writes no byte it does not own,
-// so there is no over-copy and no width dispatch.
+// As above, with one predicate for the load and the store, so each token's own
+// length is copied and nothing more.
 size_t DecompressIntoStridedExact(const StridedDictionary& dict, const Column& col,
                                   uint8_t* out) {
   const uint8_t* slots = dict.slots;
@@ -1163,34 +1118,22 @@ std::vector<uint8_t> PackValues(const uint32_t* vals, size_t n, size_t bits) {
 
 namespace {
 
-// Random dictionary access, rather than output stores, limits these loops. Each token
-// sits in a fixed slot of the strided view and its length in a dense byte array small
-// enough to stay resident, so decoding a code costs one unpredictable payload lookup.
-// Block prefetching cannot hide a lookup whose index becomes available only one code
-// before use, and would add another pass.
-// Each loop iteration decodes a group of at least kGroupCodesRequest codes, rounded
-// up to a whole phase period (below): eight codes at the widths whose period is
-// eight, and four at 14 and 16. Four is the smallest request that benefits both
-// predicated and portable stores; larger ones increase code size and leave longer
-// scalar remainders without a consistent throughput gain.
+// The packed decode loops are limited by dictionary reads, one unpredictable slot
+// load per code, not by output stores. Prefetching cannot hide a load whose index is
+// known only one code before it is used.
+//
+// Each iteration decodes a group of codes. At a fixed width the byte offset and shift
+// a code is read at repeat every 8 / gcd(kBits, 8) codes: 8 at odd widths, 4 at 2,
+// 6, 10 and 14, 2 at 4 and 12, 1 at 8 and 16. A group is a multiple of that period, so
+// every offset and shift is a compile-time constant and the stream pointer advances once
+// per group. A group is also at least kGroupCodesRequest codes, which gives independent
+// dictionary reads at 16 bits; larger groups made the code bigger without a
+// consistent gain.
+//
+// A group's last code is read by a 4-byte load at a constant offset, at most 3 bytes
+// past the group. PackValues writes 4 zero bytes after the stream, which covers it.
 constexpr size_t kGroupCodesRequest = 4;
 
-// Group unroll on the bit cursor's phase period.
-//
-// At a fixed code width the (byte offset, intra-byte shift) pair a code is read
-// with repeats with period 8 / gcd(kBits, 8) codes: 8 at the widths coprime with 8,
-// 4 at 10 and 14, 2 at 12, 1 at 16. Unrolling by that period turns every offset and
-// every shift into a compile-time constant and advances the stream pointer once per
-// group instead of once per code, so the cursor arithmetic a per-code loop does
-// disappears.
-//
-// Any multiple of the period preserves constant offsets. A minimum group size also
-// exposes independent dictionary reads when the period is one, as it is at 16 bits.
-// The implementation remains a single pass with no staging or prefetch traffic.
-//
-// A group's last code is read by a 4-byte load at a constant offset, which runs at
-// most 3 bytes past the group at every width and group size used here. PackValues
-// carries 4 zero-filled tail bytes, which covers it.
 template <size_t kBits, size_t kRequest>
 struct PackedCodeGroup {
   static constexpr size_t Gcd(size_t a, size_t b) { return b == 0 ? a : Gcd(b, a % b); }
@@ -1276,9 +1219,8 @@ size_t DecompressStridedGroupBits(const StridedDictionary& dict, const uint8_t* 
 }
 
 #if defined(ONPAIR_SVE)
-// And with a predicated store. One predicate covers the load and the store, so the
-// loop reads only the token's own bytes and writes only the bytes it owns: there is no
-// fixed over-copy, and no reason to dispatch on max_token_len.
+// As DecompressStridedGroupBits, with one predicate for the load and the store, so
+// each token's own length is copied and no dispatch on max_token_len is needed.
 template <size_t kBits, bool kRecord>
 size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
                                        const uint8_t* packed, size_t ncodes, uint8_t* out,
@@ -1329,7 +1271,7 @@ size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
 }
 #endif
 
-// Runtime fallback for valid widths that training does not produce.
+// Reads the width at run time, for widths the dispatch below does not instantiate.
 template <size_t kCopy, bool kRecord>
 size_t DecompressStridedFixed(const StridedDictionary& dict, const uint8_t* packed,
                               size_t ncodes, size_t bits, uint8_t* out, size_t cap,
@@ -1354,12 +1296,8 @@ size_t DecompressStridedFixed(const StridedDictionary& dict, const uint8_t* pack
   return w;
 }
 
-// Resolve `bits` to a constant for the widths a trained dictionary can produce,
-// falling back to the runtime-width loop otherwise so no input is rejected.
-//
-// Seeding only observed bytes permits dictionaries below 256 tokens, so dispatch
-// every width that training can produce rather than sending narrow widths through
-// the runtime fallback.
+// Instantiates CALL for each width from 1 to 16. A dictionary of fewer than 256
+// tokens, from prune_absent_literals or pruning, takes a width below 8.
 #define ONPAIR_DISPATCH_BITS(bits, CALL, FALLBACK) \
   switch (bits) {                                  \
     case 1:                                        \
@@ -1429,16 +1367,10 @@ size_t DecompressThroughView(const StridedDictionary& dict, const uint8_t* packe
                            dict, packed, ncodes, bits, out, cap, max_code, before)))
 #  undef ONPAIR_STRIDED_EXACT
 #else
-  // Read the width, do not scan for it: an O(tokens) scan here costs 1-3% on
-  // dictionaries of 20-60k tokens, which is charged to decode for something a
-  // stored format keeps in its header. See CompactDictionary::max_token_len.
-  //
-  // Only widths a single store can carry, for the reason recorded above: a 12-byte
-  // copy moves 25% fewer bytes than 16 but needs two stores and lost 4-6% wherever
-  // it applied. Narrowing to 8 is worth 25-28% on the corpora that allow it.
-  //
-  // `out` needs kDecodePadding of slack either way, and a slot is zero-filled out
-  // to kStride, so every width here is in bounds and reads defined bytes.
+  // The copy width is 4, 8 or 16 bytes, each one store. A 12-byte copy needs two
+  // stores and measured slower than 16. `out` has kDecodePadding of slack and every
+  // slot is zero-filled to kStride, so each width stays in bounds and reads defined
+  // bytes.
   const size_t maxlen = dict.max_token_len;
   if (maxlen <= 4)
     return DecompressStridedDispatchBits<4, kRecord>(dict, packed, ncodes, bits, out, cap,
@@ -1451,10 +1383,9 @@ size_t DecompressThroughView(const StridedDictionary& dict, const uint8_t* packe
 #endif
 }
 
-// The checks DecompressPacked owes its caller before decoding, made with plain word
-// loads after one bounds check on the whole stream. Every code must index the
-// dictionary, which needs a pass only when `scan_codes` asks for it and the width can
-// express a code past the last token. The output bound is the decode loop's to check.
+// Checks made before decoding: the arguments, the stream's length, and, when
+// `scan_codes` is set and the width can express a code past the last token, every
+// code. The decode loop checks the output bound.
 void CheckPackedStream(const uint8_t* packed, size_t packed_size, size_t ncodes,
                        size_t bits, size_t num_tokens, const uint8_t* out,
                        bool scan_codes) {
@@ -1590,8 +1521,6 @@ size_t DecompressPacked(const CompactDictionary& dict, const uint8_t* packed,
 
 #undef ONPAIR_DISPATCH_BITS
 
-// --- Choosing a dictionary budget -------------------------------------------
-
 namespace {
 
 /// Bits needed to hold `x`, i.e. index of its highest set bit plus one.
@@ -1625,8 +1554,8 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
 
   std::vector<BudgetCandidate> cands;
   cands.reserve(opts.budgets.size());
-  // Retain dictionaries to recognize candidates that train to the same result.
-  // This is much cheaper than retaining every candidate's code stream.
+  // The candidates' dictionaries, kept to recognize two budgets that train to the
+  // same one.
   std::vector<CompactDictionary> dicts;
   size_t distinct = 0;
 
@@ -1636,10 +1565,8 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
     ValidateConfig(cfg);
     TrainResult tr = Train(bytes, offsets, num_rows, cfg, nullptr);
 
-    // Different budgets can train to the same dictionary. Detect equality because
-    // the threshold controller may take different paths to the same result.
-    // Tokenization is a pure function of the dictionary, so duplicates reuse the
-    // first candidate's measurements.
+    // Tokenizing depends only on the dictionary, so a candidate whose dictionary
+    // equals an earlier one reuses that candidate's measurements.
     size_t twin = dicts.size();
     for (size_t i = 0; i < dicts.size(); ++i) {
       if (dicts[i].offsets == tr.dict.offsets && dicts[i].bytes == tr.dict.bytes) {

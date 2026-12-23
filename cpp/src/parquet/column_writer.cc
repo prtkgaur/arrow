@@ -852,8 +852,7 @@ class ColumnWriterImpl {
   virtual bool OnPairHoldLimitReached() = 0;
   // Trains the OnPair dictionary on the held values and writes it and the held pages,
   // or writes them as PLAIN if that stores them smaller after compression. Later pages
-  // are then cut and written as for any encoding, in the encoding the held pages chose:
-  // for a chunk above the hold limit the choice rests on its first values only.
+  // are written in the encoding the held pages chose.
   virtual void WriteHeldOnPairPages(bool whole_chunk) = 0;
 
   // The bytes `values` takes in a page once the column's compressor has run on it.

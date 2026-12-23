@@ -15,12 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// OnPair short-string compression for benchmark comparisons with FSST. The
-// implementation follows arXiv:2508.02280 but uses adaptive merge thresholds,
-// trie-backed overflow buckets, and deterministic row sampling. Tokens are
-// at most 16 bytes. Packed streams are least-significant-bit first on any host, and
-// these in-memory functions require the documented input and output padding;
-// onpair_page.h reads and writes the stored format without it.
+// OnPair compresses short strings against a dictionary of up to 2^16 tokens of 1 to
+// 16 bytes each (arXiv:2508.02280). Training differs from the paper in three ways:
+// the merge threshold follows the rate at which the dictionary fills, a group of
+// long tokens sharing their first 8 bytes can become a trie instead of being capped,
+// and the training sample is a seeded shuffle of the rows. Packed code streams are
+// least-significant-bit first on any host. The functions here need the input and
+// output padding each one documents; onpair_page.h reads and writes the stored
+// format, which needs none.
 
 #pragma once
 
@@ -33,7 +35,7 @@
 
 namespace parquet::onpair {
 
-/// A dictionary entry id and, equivalently, a code in the code stream.
+/// A token's index in the dictionary, which is also its code in a code stream.
 using Token = uint16_t;
 
 /// Maximum byte length of any dictionary token, and the fixed width the decoder
@@ -44,46 +46,38 @@ constexpr size_t kMaxTokenSize = 16;
 /// over-stores a fixed 16-byte chunk for the final token.
 constexpr size_t kDecodePadding = kMaxTokenSize;
 
-/// Training configuration. Mirrors the reference `Config`.
+/// Training configuration.
 struct Config {
-  /// Dictionary-size budget: at most 2^max_dict_bits tokens. Valid range 8..=16.
-  /// A budget of 8 needs prune_absent_literals to be any use, since 256 mandatory
-  /// single-byte tokens fill a 256-code space exactly and leave no room for a pair.
+  /// At most 2^max_dict_bits tokens, with max_dict_bits in 8..16. A budget of 8
+  /// needs prune_absent_literals: the 256 single-byte tokens fill a 256-code space
+  /// and leave no code for a pair.
   uint8_t max_dict_bits = 12;
-  /// Dynamic-threshold byte-sampling fraction, in (0, 1].
+  /// Fraction of the column's bytes training reads, in (0, 1].
   double threshold_fraction = 0.15;
-  /// Deterministic sampling seed.
+  /// Seed of the training-sample shuffle.
   uint64_t seed = 42;
-  /// Seed the dictionary with only the byte values that actually occur, instead
-  /// of all 256.
-  ///
-  /// Every occurring byte still receives a literal token, so encoding remains
-  /// total without an escape code even at the 8-bit budget.
+  /// Start the dictionary with only the byte values the column contains, instead of
+  /// all 256. Every byte that occurs still has a single-byte token, so every value
+  /// can be tokenized without an escape code.
   bool prune_absent_literals = false;
-  /// After the column is tokenized, remove every token its codes do not use, single
-  /// bytes included, and renumber the rest in their order.
-  ///
-  /// A smaller dictionary can take a narrower code, and on columns whose values each
-  /// become one token it removes the bytes and merge steps training left behind. The
-  /// dictionary then encodes this column only: a byte it no longer holds cannot be
-  /// tokenized, so leave this off for a dictionary that will tokenize more data, or
-  /// set prune_keeps_literals.
+  /// After tokenizing, remove every token the codes do not use, single bytes
+  /// included, and renumber the rest in order, so the codes can be narrower. The
+  /// dictionary can then tokenize only bytes this column contains: leave this off, or
+  /// set prune_keeps_literals, for a dictionary that will code more values.
   bool prune_unused_tokens = false;
-  /// Let training keep every token of 9 or more bytes. On, a group of long tokens
-  /// sharing their first 8 bytes becomes a trie once it passes 128 and keeps them
-  /// all; off, a merge whose token would join a full group is not made, as in the
-  /// paper's OnPair16. Only columns with many long tokens sharing a start differ,
-  /// and there the cap stores them larger and trains slower, because the trainer
-  /// keeps meeting pairs it may not merge. Matching against a finished dictionary
-  /// always finds every token.
+  /// When set, a group of more than 128 tokens of 9 or more bytes that share their
+  /// first 8 bytes is stored as a trie and keeps every token. When unset, training
+  /// makes no merge that would add a token to a full group, as the paper's OnPair16
+  /// does; columns with many long tokens sharing a prefix then store larger and train
+  /// slower. Matching against a finished dictionary finds every token either way.
   bool long_token_trie = true;
-  /// Training reads at most this many bytes of the column, whatever
-  /// threshold_fraction allows, which bounds its time on a large chunk. The 64 MiB
-  /// default is above threshold_fraction's share of any column chunk under 400 MiB.
+  /// Upper bound on the bytes training reads, whatever threshold_fraction allows, so
+  /// that training time is bounded on a large chunk. With the default
+  /// threshold_fraction it applies only to chunks above about 427 MiB.
   uint64_t max_training_bytes = uint64_t{64} << 20;
   /// Pruning keeps every single-byte token, used or not, so the dictionary can still
-  /// tokenize any input: for a dictionary trained on part of a column that will code
-  /// the rest. Train with prune_absent_literals off, so all 256 are there to keep.
+  /// tokenize any input. This is for a dictionary trained on part of a column that
+  /// will code the rest; train it with prune_absent_literals unset.
   bool prune_keeps_literals = false;
 
   static Config Dict12() { return Config{12, 0.15, 42}; }
@@ -97,13 +91,9 @@ struct CompactDictionary {
   std::vector<uint8_t> bytes;     // read-padded
   std::vector<uint32_t> offsets;  // length num_tokens + 1
 
-  /// Length of the longest token present, which is what the decoder's gather-copy
-  /// sizes its fixed copy width from. Often well below kMaxTokenSize: TPC-H
-  /// c_address tops out at 5 bytes, and copying 16 there moves 8x the bytes it
-  /// needs to.
-  ///
-  /// Must not be smaller than the true maximum. The conservative default keeps a
-  /// dictionary safe until RecomputeMaxTokenLen is called.
+  /// Length of the longest token. The decoder copies a fixed width chosen from it,
+  /// so it must not be smaller than the true maximum. The default is safe until
+  /// RecomputeMaxTokenLen is called.
   size_t max_token_len = kMaxTokenSize;
 
   /// Derive max_token_len from `offsets`. Call after building or replacing them.
@@ -113,15 +103,14 @@ struct CompactDictionary {
       const size_t len = offsets[t + 1] - offsets[t];
       if (len > m) m = len;
     }
-    // An empty dictionary decodes nothing; stay conservative rather than pick a
-    // width from no evidence.
+    // An empty dictionary keeps the default.
     max_token_len = m == 0 ? kMaxTokenSize : m;
   }
 
   size_t num_tokens() const { return offsets.empty() ? 0 : offsets.size() - 1; }
   const uint8_t* token_ptr(Token id) const { return bytes.data() + offsets[id]; }
   size_t token_len(Token id) const { return offsets[id + 1] - offsets[id]; }
-  /// Logical (unpadded) byte size of the dictionary blob.
+  /// Token bytes without the read padding.
   size_t logical_bytes() const { return offsets.empty() ? 0 : offsets.back(); }
 };
 
@@ -138,14 +127,11 @@ struct StridedDictionary {
   /// dictionary's width can express; the entries past the last token are 0.
   std::vector<uint8_t> lens;
   size_t token_count = 0;  ///< tokens in the dictionary, without the empty entries
-  /// Same meaning and same conservative default as CompactDictionary's: the
-  /// portable kernel's fixed copy width comes from it, so it must never
-  /// understate the true maximum.
+  /// As CompactDictionary::max_token_len.
   size_t max_token_len = kMaxTokenSize;
 
   size_t num_tokens() const { return token_count; }
 
-  /// Populate from a stored dictionary. O(tokens), once per column.
   void Build(const CompactDictionary& dict);
 };
 
@@ -199,11 +185,6 @@ size_t DecodedLen(const Column& col);
 /// `out_capacity` must include kDecodePadding beyond the decoded bytes.
 size_t DecompressInto(const Column& col, uint8_t* out, size_t out_capacity);
 
-// --- Bit-packed code stream (what a real stored format uses) ----------------
-// The in-memory Column holds u16 codes; on storage the code stream is packed at
-// the true code width (ceil(log2 num_tokens)). These pack/unpack it so decode
-// pays the real unpacking cost, keeping ratio and decode mutually consistent.
-
 /// The 4 bytes at `p` as a little-endian value, on a host of either byte order.
 inline uint32_t LoadLe32(const uint8_t* p) {
   uint32_t w;
@@ -235,17 +216,14 @@ std::vector<uint8_t> PackValues(const uint32_t* vals, size_t n, size_t bits);
 /// token. `packed_size` must include the final four-byte read window, and the
 /// decoded bytes plus kDecodePadding always fit `out_capacity`.
 ///
-/// Builds a StridedDictionary internally, an O(tokens) pass, and decodes through
-/// it. Decode a series of pages against one dictionary through the overload below
-/// instead, so the build is paid once rather than per page.
+/// Builds a StridedDictionary for the call. To decode several streams against one
+/// dictionary, build the view once and use the overload below.
 size_t DecompressPacked(const CompactDictionary& dict, const uint8_t* packed,
                         size_t packed_size, size_t ncodes, size_t bits, uint8_t* out,
                         size_t out_capacity);
 
-/// Same, against a view built once by the caller. Output is byte-identical to the
-/// CompactDictionary overload. The decode loop checks `out_capacity` as it writes and
-/// throws before a store that would not fit, with no pass over the stream before it.
-/// The decoded bytes plus kDecodePadding always fit; less may, depending on the tokens.
+/// The same against a prebuilt view. Throws before any store that would pass
+/// `out_capacity`; the decoded bytes plus kDecodePadding always fit.
 size_t DecompressPacked(const StridedDictionary& dict, const uint8_t* packed,
                         size_t packed_size, size_t ncodes, size_t bits, uint8_t* out,
                         size_t out_capacity);
@@ -258,20 +236,12 @@ size_t DecompressPackedRecording(const StridedDictionary& dict, const uint8_t* p
                                  uint8_t* out, size_t out_capacity, uint32_t* before);
 
 /// Decode codes [first_code, first_code + ncodes) of a bit-packed stream without
-/// touching the codes before them. This is how a reader fetches one row: the row's
-/// first code can sit at any bit, so the range need not start on a byte.
-///
-/// Rows are a few dozen codes at most, so this is a plain loop rather than the
-/// unrolled whole-stream kernels, and it checks each code against the dictionary as
-/// it reads it instead of validating the stream in a separate pass. `out_capacity`
-/// must hold `ncodes` maximal tokens plus kDecodePadding, which bounds the output
-/// before any code is read.
+/// reading the codes before them; the range need not start on a byte. Each code is
+/// checked against the dictionary as it is read. `out_capacity` must hold `ncodes`
+/// tokens of kMaxTokenSize bytes plus kDecodePadding.
 size_t DecompressPackedRange(const StridedDictionary& dict, const uint8_t* packed,
                              size_t packed_size, size_t first_code, size_t ncodes,
                              size_t bits, uint8_t* out, size_t out_capacity);
-
-// Dictionary-budget selection: train a few budgets and keep the one that stores the
-// column in the fewest bytes.
 
 /// One trained dictionary-budget candidate.
 struct BudgetCandidate {
@@ -283,33 +253,24 @@ struct BudgetCandidate {
 };
 
 /// Bits per stored code for a dictionary of `num_tokens` tokens: ceil(log2), at
-/// least 1.
-///
-/// Not the budget. The budget caps the dictionary; this is what actually gets
-/// written, and the two differ on every column whose training saturates below its
-/// cap -- an enum trained at budget 16 still writes 6-bit codes.
+/// least 1. This is narrower than the budget when training stops short of it.
 uint8_t CodeWidth(size_t num_tokens);
 
 /// Stored bytes of the column as one dictionary page and one data page in the format
-/// of OnPairFormat.md: the dictionary, every value's code count, the row index and
-/// the codes, with both headers. A writer that cuts the column into several pages
-/// stores somewhat more, a header per page and counts and index entries whose widths
-/// follow each page's own values; the difference is small next to the codes and much
-/// the same for every candidate. Parquet's own page headers are not counted.
+/// of OnPairFormat.md, their headers included and Parquet's page headers not. Cutting
+/// the column into more pages adds a header and some row-locator bytes per page,
+/// about the same for every budget candidate.
 uint64_t ChunkStoredBytes(const Column& col);
 
 /// Which dictionary budgets to train.
 struct BudgetSearchOptions {
-  /// Budgets to train, each in the legal 8..16. A 12-bit and a 16-bit dictionary,
-  /// each pruned to the tokens its codes use and packed at the width that leaves,
-  /// store most columns about as small as the best of all nine budgets.
+  /// Budgets to train, each in 8..16. A 12-bit and a 16-bit dictionary, each pruned
+  /// to the tokens its codes use, store most columns about as small as the best of
+  /// all nine budgets.
   std::vector<uint8_t> budgets = {12, 16};
 
-  /// Everything except the budget. `base.max_dict_bits` is set for each candidate.
-  ///
-  /// Absent literals are pruned because 256 mandatory literals fill an 8-bit budget
-  /// and leave no code for a pair. Unused tokens are pruned after tokenizing, and each
-  /// candidate is measured as it would be stored, so the search compares pruned sizes.
+  /// Everything except the budget, which is set for each candidate. Candidates are
+  /// measured after pruning, as they are stored.
   Config base = Config{/*max_dict_bits=*/12, /*threshold_fraction=*/0.15, /*seed=*/42,
                        /*prune_absent_literals=*/true, /*prune_unused_tokens=*/true};
 };
@@ -319,10 +280,9 @@ struct SelectionReport {
   /// One entry per budget of BudgetSearchOptions::budgets, in that order.
   std::vector<BudgetCandidate> candidates;
   size_t chosen = 0;  ///< index into `candidates`
-  /// Distinct dictionaries among the candidates. Every budget is trained; this is fewer
-  /// than the candidate count when two budgets train to the same dictionary, which
-  /// happens whenever the trainer saturates below the smaller budget. A duplicate reuses
-  /// the first one's measurements instead of being tokenized again.
+  /// Distinct dictionaries among the candidates. Two budgets train to the same
+  /// dictionary when training stops below the smaller one; the second reuses the
+  /// first one's measurements instead of tokenizing again.
   size_t distinct_dictionaries = 0;
   double encode_s = 0;  ///< whole call, both passes
 };
