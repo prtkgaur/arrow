@@ -73,7 +73,7 @@ Value i consists of codes s to s + count(i) − 1, where s is the sum of the cou
 The row index lets a reader find s for any value from one entry and at most 63 counts,
 without decoding the values before it. Entry 0 is always 0.
 
-## What a reader must reject
+## Malformed input
 
 A reader decoding a whole page must reject it if any of these holds. It may write output
 before it detects the problem; that output is then unspecified, and the page yields no
@@ -93,7 +93,7 @@ and section sizes, that the code counts sum to m and that every row index entry 
 them. It may then read any value from its index entry and at most 63 counts, checking that
 value's codes against the dictionary as it decodes them.
 
-A dictionary page must be rejected if its version is not 1, n exceeds 65,536, or its
+A reader must reject a dictionary page if its version is not 1, n exceeds 65,536, or its
 size differs from the version, the varint, ⌈n / 2⌉ bytes of lengths and the token bytes.
 
 ## Writer choices

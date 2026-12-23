@@ -20,6 +20,7 @@
 // of onpair/fixtures.
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -29,6 +30,7 @@
 #include "arrow/result.h"
 #include "arrow/status.h"
 #include "arrow/util/io_util.h"
+#include "arrow/util/macros.h"
 #include "parquet/onpair/onpair_page.h"
 #include "parquet/onpair/test_util.h"
 

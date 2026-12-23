@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
 # distributed with this work for additional information
@@ -21,16 +20,16 @@
 It shares no code with the C++ reader, so the two agreeing on the fixtures shows the
 format document is enough to read the format. It decodes every chunk in a fixture
 directory and compares the values with <name>.values; it also checks that a few
-malformed pages from the document's reject list are rejected.
+malformed pages from the document's Malformed input section are rejected.
 
-Usage: onpair_reference_decoder.py <fixture directory>
+Usage: python3 onpair_reference_decoder.py <fixture directory>
 """
 
 import sys
 from pathlib import Path
 
 MAX_TOKENS = 65536
-MAX_32 = 2**31 - 1
+MAX_INT32 = 2**31 - 1
 
 
 class Malformed(Exception):
@@ -96,7 +95,7 @@ def decode_page(page, tokens):
     r, pos = varint(page, 3)
     m, pos = varint(page, pos)
     d, pos = varint(page, pos)
-    if r > MAX_32 or d > MAX_32 or d < m or d > 16 * m:
+    if r > MAX_INT32 or d > MAX_INT32 or d < m or d > 16 * m:
         raise Malformed("header values")
     if not tokens and m != 0:
         raise Malformed("codes with an empty dictionary")

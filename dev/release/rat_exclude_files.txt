@@ -27,6 +27,7 @@ cpp/build-support/iwyu/*
 cpp/cmake_modules/FindPythonLibsNew.cmake
 cpp/examples/parquet/parquet-arrow/cmake_modules/FindArrow.cmake
 cpp/src/parquet/.parquetcppversion
+cpp/src/parquet/onpair/fixtures/*
 cpp/src/generated/parquet_types.cpp
 cpp/src/generated/parquet_types.h
 cpp/src/generated/substrait/*
@@ -34,7 +35,6 @@ cpp/thirdparty/flatbuffers/include/flatbuffers/base.h
 cpp/thirdparty/flatbuffers/include/flatbuffers/flatbuffers.h
 cpp/thirdparty/flatbuffers/include/flatbuffers/stl_emulation.h
 cpp/thirdparty/fsst/*
-cpp/src/parquet/onpair/fixtures/*
 dev/requirements*.txt
 dev/archery/MANIFEST.in
 dev/archery/requirements*.txt
