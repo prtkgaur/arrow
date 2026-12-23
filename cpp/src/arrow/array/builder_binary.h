@@ -181,7 +181,7 @@ class BaseBinaryBuilder
         static_cast<offset_type>(value_data_builder_.length()) - offsets[0];
     offset_type* out = offsets_builder_.mutable_data() + offsets_builder_.length();
     for (int64_t i = 0; i < length; ++i) out[i] = offsets[i] + shift;
-    offsets_builder_.bytes_builder()->UnsafeAdvance(length * sizeof(offset_type));
+    offsets_builder_.UnsafeAdvance(length);
     value_data_builder_.UnsafeAppend(data + offsets[0], offsets[length] - offsets[0]);
     UnsafeAppendToBitmap(NULLPTR, length);
   }
