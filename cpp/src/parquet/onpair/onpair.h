@@ -28,9 +28,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
-#include <stdexcept>
 #include <vector>
 
 namespace parquet::onpair {
@@ -184,28 +182,6 @@ size_t DecodedLen(const Column& col);
 /// Decode the whole column into `out`, returning bytes written.
 /// `out_capacity` must include kDecodePadding beyond the decoded bytes.
 size_t DecompressInto(const Column& col, uint8_t* out, size_t out_capacity);
-
-/// The 4 bytes at `p` as a little-endian value, on a host of either byte order.
-inline uint32_t LoadLe32(const uint8_t* p) {
-  uint32_t w;
-  std::memcpy(&w, p, sizeof(w));
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  w = __builtin_bswap32(w);
-#endif
-  return w;
-}
-
-/// Read `nbits` (<=25) at bit offset `bitpos`, little-endian / LSB-first.
-/// `p` must have 4 readable bytes at the containing word.
-inline uint32_t GetBits(const uint8_t* p, size_t size, size_t bitpos, size_t nbits) {
-  const size_t byte_offset = bitpos >> 3;
-  if (p == nullptr || nbits == 0 || nbits > 25 || byte_offset > size ||
-      size - byte_offset < sizeof(uint32_t)) {
-    throw std::invalid_argument("Invalid OnPair bit range");
-  }
-  const uint32_t w = LoadLe32(p + byte_offset);
-  return (w >> (bitpos & 7)) & (nbits >= 32 ? 0xFFFFFFFFu : ((1u << nbits) - 1));
-}
 
 /// Pack `n` values (each < 2^bits, bits in 1..=25) LSB-first. The result has 4
 /// trailing pad bytes (so a 4-byte window at the last value is in bounds); the

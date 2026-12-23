@@ -23,15 +23,13 @@
 #include <stdexcept>
 #include <string>
 
+#include "parquet/onpair/onpair_internal.h"
+
 namespace parquet::onpair {
 namespace {
 
 [[noreturn]] void Bad(const char* what) {
   throw std::invalid_argument(std::string("OnPair ") + what);
-}
-
-size_t BitsFor(uint64_t x) {
-  return x == 0 ? 0 : 64 - static_cast<size_t>(__builtin_clzll(x));
 }
 
 // ceil(n * bits / 8), the bytes of n bit-packed values, or a throw if that overflows.
@@ -94,16 +92,6 @@ class BitWriter {
   size_t used_ = 0;
 };
 
-// The 8 bytes at `p` as a little-endian value, on a host of either byte order.
-inline uint64_t LoadLe64(const uint8_t* p) {
-  uint64_t w;
-  std::memcpy(&w, p, sizeof(w));
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  w = __builtin_bswap64(w);
-#endif
-  return w;
-}
-
 // Value i of a section of `bits`-bit values, `bits` in 1..32, reading only the
 // section's bytes: one 8-byte load where the section has 8 bytes left, and the
 // remaining bytes one at a time near its end.
@@ -113,7 +101,7 @@ inline uint32_t ReadValue(const uint8_t* p, size_t size, uint64_t i, size_t bits
   const size_t shift = static_cast<size_t>(bitpos & 7);
   const uint64_t mask = (uint64_t{1} << bits) - 1;
   if (byte <= size && size - byte >= 8) {
-    return static_cast<uint32_t>((LoadLe64(p + byte) >> shift) & mask);
+    return static_cast<uint32_t>((internal::LoadLe<uint64_t>(p + byte) >> shift) & mask);
   }
   const size_t need = (shift + bits + 7) / 8;
   if (byte > size || size - byte < need) Bad("page section is truncated");
@@ -136,7 +124,8 @@ class BitReader {
   uint32_t Next() {
     uint32_t v;
     if (has_fast_ && bitpos_ <= fast_end_) {
-      v = static_cast<uint32_t>((LoadLe64(p_ + (bitpos_ >> 3)) >> (bitpos_ & 7)) & mask_);
+      v = static_cast<uint32_t>(
+          (internal::LoadLe<uint64_t>(p_ + (bitpos_ >> 3)) >> (bitpos_ & 7)) & mask_);
     } else {
       v = ReadValue(p_, size_, bitpos_ / bits_, bits_);
     }
@@ -188,8 +177,8 @@ LocatorWidths WidthsFor(const uint32_t* row_offsets, size_t num_rows) {
     max_count = std::max(max_count, row_offsets[i + 1] - row_offsets[i]);
     if (i % kRowIndexStride == 0) max_offset = row_offsets[i] - row_offsets[0];
   }
-  w.count_bits = std::max<size_t>(1, BitsFor(max_count));
-  w.index_bits = std::max<size_t>(1, BitsFor(max_offset));
+  w.count_bits = std::max<size_t>(1, internal::BitsFor(max_count));
+  w.index_bits = std::max<size_t>(1, internal::BitsFor(max_offset));
   w.index_entries = (num_rows + kRowIndexStride - 1) / kRowIndexStride;
   return w;
 }

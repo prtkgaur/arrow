@@ -16,11 +16,10 @@
 // under the License.
 
 #include "parquet/onpair/onpair.h"
-#include "parquet/onpair/onpair_page.h"
 
 #include <algorithm>
 #include <array>
-#include <cassert>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -29,12 +28,23 @@
 #include <stdexcept>
 #include <utility>
 
+#include "arrow/util/endian.h"
+#include "arrow/util/macros.h"
+#include "parquet/onpair/onpair_internal.h"
+#include "parquet/onpair/onpair_page.h"
+
 // With SVE the decode loops store exactly each token's length, instead of a
 // fixed-width copy. The portable loops produce the same bytes.
-#if defined(__ARM_FEATURE_SVE) && defined(__BYTE_ORDER__) && \
-    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#if defined(__ARM_FEATURE_SVE) && ARROW_LITTLE_ENDIAN
 #  define ONPAIR_SVE 1
 #  include <arm_sve.h>
+#endif
+
+// GCC and Clang take always_inline on a lambda; other compilers decide for themselves.
+#if defined(__GNUC__)
+#  define ONPAIR_LAMBDA_FORCE_INLINE __attribute__((always_inline))
+#else
+#  define ONPAIR_LAMBDA_FORCE_INLINE
 #endif
 
 namespace parquet::onpair {
@@ -137,10 +147,7 @@ inline uint64_t LoadLeU64(const uint8_t* data, size_t data_len, size_t len) {
                  : std::min(len, data_len);
   uint64_t v = 0;
   std::memcpy(&v, data, n);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  v = __builtin_bswap64(v);
-#endif
-  return v;
+  return ::arrow::bit_util::FromLittleEndian(v);
 }
 
 /// Mask of the low len*8 bits in a u64.
@@ -150,7 +157,7 @@ inline uint64_t MaskU64(size_t len) {
 
 /// Count of matching low bytes between two packed suffixes.
 inline size_t MatchingLowBytes(uint64_t x) {
-  return x == 0 ? 8 : (static_cast<size_t>(__builtin_ctzll(x)) >> 3);
+  return static_cast<size_t>(std::countr_zero(x)) >> 3;
 }
 
 // An open-addressing map from u64 to u32, with the key and value in one 16-byte
@@ -434,7 +441,7 @@ class LongestPrefixMatcher {
     size_t short_max = std::min(max_len, kBucketPrefixLen);
     uint32_t cand = present & (((uint32_t{1} << short_max) - 1) & ~uint32_t{3});
     while (cand != 0) {
-      size_t len = 32 - static_cast<size_t>(__builtin_clz(cand));
+      size_t len = 32 - static_cast<size_t>(std::countl_zero(cand));
       cand &= ~(uint32_t{1} << (len - 1));
       uint32_t tok = short_by_len_[len].Find(low64 & MaskU64(len));
       if (tok != kFlatEmpty) {
@@ -689,8 +696,7 @@ struct TrainResult {
 /// The byte values the column contains, which become its single-byte tokens. There
 /// are at most 256 and the narrowest budget holds 256 codes, so every byte that
 /// occurs gets a token.
-std::vector<uint8_t> ChooseLiterals(const uint8_t* data, size_t total_bytes,
-                                    size_t budget) {
+std::vector<uint8_t> ChooseLiterals(const uint8_t* data, size_t total_bytes) {
   bool present[256] = {};
   for (size_t i = 0; i < total_bytes; ++i) present[data[i]] = true;
 
@@ -698,8 +704,6 @@ std::vector<uint8_t> ChooseLiterals(const uint8_t* data, size_t total_bytes,
   for (int b = 0; b < 256; ++b) {
     if (present[b]) lits.push_back(static_cast<uint8_t>(b));
   }
-  assert(lits.size() <= budget && "a byte alphabet cannot outgrow a 256-code budget");
-  (void)budget;
   return lits;
 }
 
@@ -714,7 +718,7 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
 
   std::vector<uint8_t> lits;
   if (cfg.prune_absent_literals) {
-    lits = ChooseLiterals(data, total_bytes, dict_capacity);
+    lits = ChooseLiterals(data, total_bytes);
   } else {
     lits.resize(256);
     for (int i = 0; i < 256; ++i) lits[i] = static_cast<uint8_t>(i);
@@ -1153,7 +1157,7 @@ inline uint32_t GroupCodeAt(const uint8_t* p) {
   static_assert(kBits >= 1 && kBits <= 25, "the mask below would overflow");
   static_assert(kShift + kBits <= 32, "one 4-byte load must cover the code");
   constexpr uint32_t kMask = (uint32_t{1} << kBits) - 1;
-  const uint32_t word = LoadLe32(p + kOff);
+  const uint32_t word = internal::LoadLe<uint32_t>(p + kOff);
   return (word >> kShift) & kMask;
 }
 
@@ -1161,8 +1165,8 @@ inline uint32_t GroupCodeAt(const uint8_t* p) {
 // is sequenced left to right, which the callers rely on: the write cursor advances
 // by each token's own length in turn.
 template <size_t kBits, typename Emit, size_t... J>
-__attribute__((always_inline)) inline void ForEachCodeInGroup(const uint8_t* p, Emit emit,
-                                                              std::index_sequence<J...>) {
+ARROW_FORCE_INLINE void ForEachCodeInGroup(const uint8_t* p, Emit emit,
+                                           std::index_sequence<J...>) {
   (emit(GroupCodeAt<kBits, J>(p)), ...);
 }
 
@@ -1179,7 +1183,7 @@ size_t DecompressStridedGroupBits(const StridedDictionary& dict, const uint8_t* 
   uint32_t mc = 0;
   // Forced inline: with the largest-code update in it, GCC 11 otherwise outlines this
   // lambda at some widths (9 and 11 among them) and calls it once per code.
-  auto emit = [&](uint32_t code) __attribute__((always_inline)) {
+  auto emit = [&](uint32_t code) ONPAIR_LAMBDA_FORCE_INLINE {
     mc = code > mc ? code : mc;
     if constexpr (kRecord) *before++ = static_cast<uint32_t>(w);
     std::memcpy(out + w, slots + size_t{code} * StridedDictionary::kStride, kCopy);
@@ -1207,7 +1211,7 @@ size_t DecompressStridedGroupBits(const StridedDictionary& dict, const uint8_t* 
   constexpr uint32_t kMask = (uint32_t{1} << kBits) - 1;
   size_t bitpos = 0;
   for (size_t i = g * Group::kCodes; i < ncodes; ++i) {
-    const uint32_t word = LoadLe32(p + (bitpos >> 3));
+    const uint32_t word = internal::LoadLe<uint32_t>(p + (bitpos >> 3));
     uint32_t code = (word >> (bitpos & 7)) & kMask;
     bitpos += kBits;
     if (cap - w < kMaxTokenSize)
@@ -1232,7 +1236,7 @@ size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
   size_t w = 0;
   uint32_t mc = 0;
   // Forced inline, for the reason given in DecompressStridedGroupBits.
-  auto emit = [&](uint32_t code) __attribute__((always_inline)) {
+  auto emit = [&](uint32_t code) ONPAIR_LAMBDA_FORCE_INLINE {
     mc = code > mc ? code : mc;
     if constexpr (kRecord) *before++ = static_cast<uint32_t>(w);
     const uint32_t len = lens[code];
@@ -1259,7 +1263,7 @@ size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
   constexpr uint32_t kMask = (uint32_t{1} << kBits) - 1;
   size_t bitpos = 0;
   for (size_t i = g * Group::kCodes; i < ncodes; ++i) {
-    const uint32_t word = LoadLe32(p + (bitpos >> 3));
+    const uint32_t word = internal::LoadLe<uint32_t>(p + (bitpos >> 3));
     uint32_t code = (word >> (bitpos & 7)) & kMask;
     bitpos += kBits;
     if (cap - w < kMaxTokenSize)
@@ -1271,69 +1275,45 @@ size_t DecompressStridedGroupExactBits(const StridedDictionary& dict,
 }
 #endif
 
-// Reads the width at run time, for widths the dispatch below does not instantiate.
-template <size_t kCopy, bool kRecord>
-size_t DecompressStridedFixed(const StridedDictionary& dict, const uint8_t* packed,
-                              size_t ncodes, size_t bits, uint8_t* out, size_t cap,
-                              uint32_t* max_code, uint32_t* before) {
-  const uint8_t* slots = dict.slots;
-  const uint8_t* lens = dict.lens.data();
-  const uint32_t mask = (bits >= 32) ? 0xFFFFFFFFu : ((1u << bits) - 1);
-  size_t bitpos = 0, w = 0;
-  uint32_t mc = 0;
-  for (size_t i = 0; i < ncodes; ++i) {
-    const uint32_t word = LoadLe32(packed + (bitpos >> 3));
-    uint32_t code = (word >> (bitpos & 7)) & mask;
-    bitpos += bits;
-    mc = code > mc ? code : mc;
-    if (cap - w < kMaxTokenSize)
-      throw std::invalid_argument("OnPair output buffer is too small");
-    if constexpr (kRecord) *before++ = static_cast<uint32_t>(w);
-    std::memcpy(out + w, slots + size_t{code} * StridedDictionary::kStride, kCopy);
-    w += lens[code];
-  }
-  *max_code = mc > *max_code ? mc : *max_code;
-  return w;
-}
-
-// Instantiates CALL for each width from 1 to 16. A dictionary of fewer than 256
-// tokens, from prune_absent_literals or pruning, takes a width below 8.
-#define ONPAIR_DISPATCH_BITS(bits, CALL, FALLBACK) \
-  switch (bits) {                                  \
-    case 1:                                        \
-      return CALL(1);                              \
-    case 2:                                        \
-      return CALL(2);                              \
-    case 3:                                        \
-      return CALL(3);                              \
-    case 4:                                        \
-      return CALL(4);                              \
-    case 5:                                        \
-      return CALL(5);                              \
-    case 6:                                        \
-      return CALL(6);                              \
-    case 7:                                        \
-      return CALL(7);                              \
-    case 8:                                        \
-      return CALL(8);                              \
-    case 9:                                        \
-      return CALL(9);                              \
-    case 10:                                       \
-      return CALL(10);                             \
-    case 11:                                       \
-      return CALL(11);                             \
-    case 12:                                       \
-      return CALL(12);                             \
-    case 13:                                       \
-      return CALL(13);                             \
-    case 14:                                       \
-      return CALL(14);                             \
-    case 15:                                       \
-      return CALL(15);                             \
-    case 16:                                       \
-      return CALL(16);                             \
-    default:                                       \
-      return FALLBACK;                             \
+// Instantiates CALL for each width from 1 to 16, the widths ValidatePackedArguments
+// accepts. A dictionary of fewer than 256 tokens, from prune_absent_literals or
+// pruning, takes a width below 8.
+#define ONPAIR_DISPATCH_BITS(bits, CALL)                               \
+  switch (bits) {                                                      \
+    case 1:                                                            \
+      return CALL(1);                                                  \
+    case 2:                                                            \
+      return CALL(2);                                                  \
+    case 3:                                                            \
+      return CALL(3);                                                  \
+    case 4:                                                            \
+      return CALL(4);                                                  \
+    case 5:                                                            \
+      return CALL(5);                                                  \
+    case 6:                                                            \
+      return CALL(6);                                                  \
+    case 7:                                                            \
+      return CALL(7);                                                  \
+    case 8:                                                            \
+      return CALL(8);                                                  \
+    case 9:                                                            \
+      return CALL(9);                                                  \
+    case 10:                                                           \
+      return CALL(10);                                                 \
+    case 11:                                                           \
+      return CALL(11);                                                 \
+    case 12:                                                           \
+      return CALL(12);                                                 \
+    case 13:                                                           \
+      return CALL(13);                                                 \
+    case 14:                                                           \
+      return CALL(14);                                                 \
+    case 15:                                                           \
+      return CALL(15);                                                 \
+    case 16:                                                           \
+      return CALL(16);                                                 \
+    default:                                                           \
+      throw std::invalid_argument("Invalid OnPair packed code width"); \
   }
 
 template <size_t kCopy, bool kRecord>
@@ -1343,9 +1323,7 @@ size_t DecompressStridedDispatchBits(const StridedDictionary& dict, const uint8_
 #define ONPAIR_STRIDED(B)                                                       \
   DecompressStridedGroupBits<kCopy, B, kRecord>(dict, packed, ncodes, out, cap, \
                                                 max_code, before)
-  ONPAIR_DISPATCH_BITS(bits, ONPAIR_STRIDED,
-                       (DecompressStridedFixed<kCopy, kRecord>(
-                           dict, packed, ncodes, bits, out, cap, max_code, before)))
+  ONPAIR_DISPATCH_BITS(bits, ONPAIR_STRIDED)
 #undef ONPAIR_STRIDED
 }
 
@@ -1362,9 +1340,7 @@ size_t DecompressThroughView(const StridedDictionary& dict, const uint8_t* packe
 #  define ONPAIR_STRIDED_EXACT(B)                                               \
     DecompressStridedGroupExactBits<B, kRecord>(dict, packed, ncodes, out, cap, \
                                                 max_code, before)
-  ONPAIR_DISPATCH_BITS(bits, ONPAIR_STRIDED_EXACT,
-                       (DecompressStridedFixed<kMaxTokenSize, kRecord>(
-                           dict, packed, ncodes, bits, out, cap, max_code, before)))
+  ONPAIR_DISPATCH_BITS(bits, ONPAIR_STRIDED_EXACT)
 #  undef ONPAIR_STRIDED_EXACT
 #else
   // The copy width is 4, 8 or 16 bytes, each one store. A 12-byte copy needs two
@@ -1402,7 +1378,7 @@ void CheckPackedStream(const uint8_t* packed, size_t packed_size, size_t ncodes,
     uint32_t max_code = 0;
     for (size_t i = 0; i < ncodes; ++i) {
       const size_t pos = i * bits;
-      const uint32_t word = LoadLe32(packed + (pos >> 3));
+      const uint32_t word = internal::LoadLe<uint32_t>(packed + (pos >> 3));
       max_code = std::max(max_code, (word >> (pos & 7)) & mask);
     }
     if (max_code >= num_tokens) {
@@ -1412,18 +1388,18 @@ void CheckPackedStream(const uint8_t* packed, size_t packed_size, size_t ncodes,
   if (out == nullptr) throw std::invalid_argument("OnPair output buffer is too small");
 }
 
-}  // namespace
-
-namespace {
+void CheckView(const StridedDictionary& dict) {
+  if ((dict.slots == nullptr && !dict.lens.empty()) ||
+      dict.max_token_len > kMaxTokenSize) {
+    throw std::invalid_argument("Invalid OnPair strided dictionary");
+  }
+}
 
 template <bool kRecord>
 size_t DecompressPackedImpl(const StridedDictionary& dict, const uint8_t* packed,
                             size_t packed_size, size_t ncodes, size_t bits, uint8_t* out,
                             size_t out_capacity, uint32_t* before) {
-  if ((dict.slots == nullptr && !dict.lens.empty()) ||
-      dict.max_token_len > kMaxTokenSize) {
-    throw std::invalid_argument("Invalid OnPair strided dictionary");
-  }
+  CheckView(dict);
   // The view has an entry for every code of its own width, so a stream of that width or
   // narrower reads only inside it, and the decode loop checks its codes as it goes.
   // A wider stream, which no trained dictionary writes, is checked before decoding.
@@ -1469,7 +1445,7 @@ size_t DecompressRangeFixed(const StridedDictionary& dict, const uint8_t* packed
   const uint32_t mask = (uint32_t{1} << bits) - 1;
   size_t bitpos = first_code * bits, w = 0;
   for (size_t i = 0; i < ncodes; ++i) {
-    const uint32_t word = LoadLe32(packed + (bitpos >> 3));
+    const uint32_t word = internal::LoadLe<uint32_t>(packed + (bitpos >> 3));
     const uint32_t code = (word >> (bitpos & 7)) & mask;
     bitpos += bits;
     if (code >= ntokens) {
@@ -1486,10 +1462,7 @@ size_t DecompressRangeFixed(const StridedDictionary& dict, const uint8_t* packed
 size_t DecompressPackedRange(const StridedDictionary& dict, const uint8_t* packed,
                              size_t packed_size, size_t first_code, size_t ncodes,
                              size_t bits, uint8_t* out, size_t out_capacity) {
-  if ((dict.slots == nullptr && !dict.lens.empty()) ||
-      dict.max_token_len > kMaxTokenSize) {
-    throw std::invalid_argument("Invalid OnPair strided dictionary");
-  }
+  CheckView(dict);
   ValidatePackedArguments(dict.num_tokens(), bits);
   if (ncodes == 0) return 0;
   if (packed == nullptr || first_code > std::numeric_limits<size_t>::max() - ncodes ||
@@ -1520,19 +1493,11 @@ size_t DecompressPacked(const CompactDictionary& dict, const uint8_t* packed,
 }
 
 #undef ONPAIR_DISPATCH_BITS
-
-namespace {
-
-/// Bits needed to hold `x`, i.e. index of its highest set bit plus one.
-size_t BitsFor(uint64_t x) {
-  return x == 0 ? 0 : 64 - static_cast<size_t>(__builtin_clzll(x));
-}
-
-}  // namespace
+#undef ONPAIR_LAMBDA_FORCE_INLINE
 
 uint8_t CodeWidth(size_t num_tokens) {
   if (num_tokens <= 1) return 1;
-  return static_cast<uint8_t>(BitsFor(static_cast<uint64_t>(num_tokens - 1)));
+  return static_cast<uint8_t>(internal::BitsFor(static_cast<uint64_t>(num_tokens - 1)));
 }
 
 uint64_t ChunkStoredBytes(const Column& col) {
