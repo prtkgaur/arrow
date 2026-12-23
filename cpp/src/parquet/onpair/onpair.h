@@ -118,6 +118,13 @@ struct PARQUET_EXPORT StridedDictionary {
   /// two <= 64, so a 64-byte-aligned base puts every slot inside a single line.
   static constexpr size_t kStride = kMaxTokenSize;
 
+  // `slots` points into `storage`, so a copy would point into the original.
+  StridedDictionary() = default;
+  StridedDictionary(const StridedDictionary&) = delete;
+  StridedDictionary& operator=(const StridedDictionary&) = delete;
+  StridedDictionary(StridedDictionary&&) = default;
+  StridedDictionary& operator=(StridedDictionary&&) = default;
+
   std::vector<uint8_t> storage;  ///< backing bytes; `slots` is aligned into this
   uint8_t* slots = nullptr;      ///< kStride bytes per token, 64-byte aligned
   /// Parallel token lengths, one byte each. Holds an entry for every code the
