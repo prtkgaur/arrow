@@ -143,14 +143,6 @@ struct Column {
   size_t num_rows() const { return row_offsets.empty() ? 0 : row_offsets.size() - 1; }
 };
 
-/// Wall-clock seconds spent in each phase of Compress. The three sum to the
-/// whole call. Only for attributing encode cost; pass null in a timed run.
-struct EncodeProfile {
-  double train_s = 0;     ///< greedy pairing pass over the shuffled sample
-  double rebuild_s = 0;   ///< sort the dictionary, rebuild the matcher over it
-  double tokenize_s = 0;  ///< tokenize every row against the frozen dictionary
-};
-
 /// Train a dictionary against (bytes, offsets) and greedily tokenize every row.
 ///
 /// Memory, besides the input: 4 bytes per row for the training order and 4 for the
@@ -160,21 +152,7 @@ struct EncodeProfile {
 /// and malformed arguments std::invalid_argument; neither leaves partial output.
 /// `offsets` has length num_rows + 1; row i is bytes[offsets[i]..offsets[i+1]].
 Column Compress(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
-                size_t num_rows, const Config& cfg, EncodeProfile* profile = nullptr);
-
-/// Tokenize every row against a token set trained elsewhere, skipping OnPair's
-/// own training. `token_bytes`/`token_offsets` are a raw token list in the same
-/// layout as CompactDictionary but without the read padding; the returned
-/// column's dictionary is its canonical (sorted, padded) form, so token ids are
-/// reassigned and the caller's numbering is not preserved.
-///
-/// This exists so an alternative dictionary trainer can be measured against
-/// OnPair's with the parsing pass and the decode pass held literally identical.
-/// The token set must contain all 256 single bytes, which is what lets both
-/// tokenize without an escape mechanism.
-Column CompressWithTokens(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
-                          size_t num_rows, const std::vector<uint8_t>& token_bytes,
-                          const std::vector<uint32_t>& token_offsets);
+                size_t num_rows, const Config& cfg);
 
 /// Exact decoded byte length of the whole column (sum of token lengths).
 size_t DecodedLen(const Column& col);
@@ -260,7 +238,6 @@ struct SelectionReport {
   /// dictionary when training stops below the smaller one; the second reuses the
   /// first one's measurements instead of tokenizing again.
   size_t distinct_dictionaries = 0;
-  double encode_s = 0;  ///< whole call, both passes
 };
 
 /// Train each requested budget and return the column of the candidate with the

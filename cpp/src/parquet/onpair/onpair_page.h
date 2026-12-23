@@ -123,8 +123,4 @@ size_t DecodeRow(const StridedDictionary& dict, const PageView& v, size_t row,
 size_t DecodeRow(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
                  size_t row, uint8_t* out, size_t out_capacity);
 
-/// The bytes of the per-row code counts and the row index for rows with these code
-/// counts, as EncodePage stores them.
-size_t RowLocatorBytes(const uint32_t* row_offsets, size_t num_rows);
-
 }  // namespace parquet::onpair

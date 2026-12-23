@@ -274,6 +274,13 @@ void CheckCountsAndIndex(const PageView& v, uint32_t* ends) {
   if (code != v.num_codes) Bad("page code counts do not add up to its code count");
 }
 
+// The bytes EncodePage stores for the per-row code counts and the row index.
+size_t RowLocatorBytes(const uint32_t* row_offsets, size_t num_rows) {
+  const LocatorWidths w = WidthsFor(row_offsets, num_rows);
+  return SectionBytes(num_rows, w.count_bits) +
+         SectionBytes(w.index_entries, w.index_bits);
+}
+
 }  // namespace
 
 size_t SerializedDictionaryBytes(const CompactDictionary& dict) {
@@ -319,12 +326,6 @@ CompactDictionary ParseDictionary(const uint8_t* data, size_t size) {
   dict.bytes.resize(dict.bytes.size() + kMaxTokenSize, 0);
   dict.RecomputeMaxTokenLen();
   return dict;
-}
-
-size_t RowLocatorBytes(const uint32_t* row_offsets, size_t num_rows) {
-  const LocatorWidths w = WidthsFor(row_offsets, num_rows);
-  return SectionBytes(num_rows, w.count_bits) +
-         SectionBytes(w.index_entries, w.index_bits);
 }
 
 size_t EncodedPageBytes(const Column& col, size_t first_row, size_t num_rows) {

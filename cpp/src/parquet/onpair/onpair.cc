@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -709,9 +708,7 @@ std::vector<uint8_t> ChooseLiterals(const uint8_t* data, size_t total_bytes) {
 
 // Training follows the paper's section 3.2.
 TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
-                  const Config& cfg, EncodeProfile* profile) {
-  using Clock = std::chrono::steady_clock;
-  auto t0 = Clock::now();
+                  const Config& cfg) {
   size_t dict_capacity = size_t{1} << cfg.max_dict_bits;
 
   size_t total_bytes = n == 0 ? 0 : offsets[n];
@@ -835,7 +832,6 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
 
   std::vector<uint8_t> sorted_bytes;
   std::vector<uint32_t> sorted_offsets;
-  auto t1 = Clock::now();
   SortTokens(dict_bytes, dict_offsets, &sorted_bytes, &sorted_offsets);
   PadRaw(&sorted_bytes, sorted_offsets);
 
@@ -844,10 +840,6 @@ TrainResult Train(const uint8_t* data, const uint32_t* offsets, size_t n,
   dict.offsets = std::move(sorted_offsets);
   dict.RecomputeMaxTokenLen();
   LongestPrefixMatcher final_lpm = LongestPrefixMatcher::FromDictionary(dict);
-  if (profile != nullptr) {
-    profile->train_s = std::chrono::duration<double>(t1 - t0).count();
-    profile->rebuild_s = std::chrono::duration<double>(Clock::now() - t1).count();
-  }
   return TrainResult{std::move(dict), std::move(final_lpm)};
 }
 
@@ -873,20 +865,15 @@ void EncodeStrings(const uint8_t* data, const uint32_t* offsets, size_t n,
 }  // namespace
 
 Column Compress(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
-                size_t num_rows, const Config& cfg, EncodeProfile* profile) {
+                size_t num_rows, const Config& cfg) {
   ValidateConfig(cfg);
   ValidateRows(bytes, bytes_len, offsets, num_rows);
-  TrainResult tr = Train(bytes, offsets, num_rows, cfg, profile);
+  TrainResult tr = Train(bytes, offsets, num_rows, cfg);
   Column col;
   col.dict = std::move(tr.dict);
   col.codes.reserve(num_rows == 0 ? 0 : offsets[num_rows]);
   col.row_offsets.reserve(num_rows + 1);
-  auto t0 = std::chrono::steady_clock::now();
   EncodeStrings(bytes, offsets, num_rows, tr.lpm, &col.codes, &col.row_offsets);
-  if (profile != nullptr) {
-    profile->tokenize_s =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  }
   if (cfg.prune_unused_tokens)
     col = PruneUnusedTokens(std::move(col), cfg.prune_keeps_literals);
   return col;
@@ -916,46 +903,6 @@ Column PruneUnusedTokens(Column col, bool keep_literals) {
   dict.RecomputeMaxTokenLen();
   for (uint16_t& c : col.codes) c = remap[c];
   col.dict = std::move(dict);
-  return col;
-}
-
-Column CompressWithTokens(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
-                          size_t num_rows, const std::vector<uint8_t>& token_bytes,
-                          const std::vector<uint32_t>& token_offsets) {
-  if (token_offsets.empty() || token_offsets.front() != 0 ||
-      token_offsets.back() != token_bytes.size() || token_offsets.size() > 65537) {
-    throw std::invalid_argument("Invalid OnPair token offsets");
-  }
-  std::array<bool, 256> has_literal{};
-  for (size_t i = 0; i + 1 < token_offsets.size(); ++i) {
-    const size_t length = token_offsets[i + 1] - token_offsets[i];
-    if (token_offsets[i] > token_offsets[i + 1] || length == 0 ||
-        length > kMaxTokenSize) {
-      throw std::invalid_argument("OnPair tokens must contain between 1 and 16 bytes");
-    }
-    if (token_offsets[i + 1] - token_offsets[i] == 1) {
-      has_literal[token_bytes[token_offsets[i]]] = true;
-    }
-  }
-  if (!std::all_of(has_literal.begin(), has_literal.end(),
-                   [](bool present) { return present; })) {
-    throw std::invalid_argument("OnPair token set must contain every byte literal");
-  }
-  ValidateRows(bytes, bytes_len, offsets, num_rows);
-  std::vector<uint8_t> sorted_bytes;
-  std::vector<uint32_t> sorted_offsets;
-  SortTokens(token_bytes, token_offsets, &sorted_bytes, &sorted_offsets);
-  PadRaw(&sorted_bytes, sorted_offsets);
-
-  Column col;
-  col.dict.bytes = std::move(sorted_bytes);
-  col.dict.offsets = std::move(sorted_offsets);
-  col.dict.RecomputeMaxTokenLen();
-  LongestPrefixMatcher lpm = LongestPrefixMatcher::FromDictionary(col.dict);
-
-  col.codes.reserve(num_rows == 0 ? 0 : offsets[num_rows]);
-  col.row_offsets.reserve(num_rows + 1);
-  EncodeStrings(bytes, offsets, num_rows, lpm, &col.codes, &col.row_offsets);
   return col;
 }
 
@@ -1515,7 +1462,6 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
   if (opts.budgets.empty()) {
     throw std::invalid_argument("OnPair needs at least one dictionary budget");
   }
-  const auto started = std::chrono::steady_clock::now();
 
   std::vector<BudgetCandidate> cands;
   cands.reserve(opts.budgets.size());
@@ -1528,7 +1474,7 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
     Config cfg = opts.base;
     cfg.max_dict_bits = b;
     ValidateConfig(cfg);
-    TrainResult tr = Train(bytes, offsets, num_rows, cfg, nullptr);
+    TrainResult tr = Train(bytes, offsets, num_rows, cfg);
 
     // Tokenizing depends only on the dictionary, so a candidate whose dictionary
     // equals an earlier one reuses that candidate's measurements.
@@ -1579,14 +1525,12 @@ Column CompressAuto(const uint8_t* bytes, size_t bytes_len, const uint32_t* offs
 
   Config winner = opts.base;
   winner.max_dict_bits = cands[chosen].budget;
-  Column col = Compress(bytes, bytes_len, offsets, num_rows, winner, nullptr);
+  Column col = Compress(bytes, bytes_len, offsets, num_rows, winner);
 
   if (report != nullptr) {
     report->candidates = std::move(cands);
     report->chosen = chosen;
     report->distinct_dictionaries = distinct;
-    report->encode_s =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
   }
   return col;
 }
