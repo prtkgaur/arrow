@@ -239,7 +239,7 @@ class CodeStream {
       const size_t from = static_cast<size_t>(s.direct_ * s.bits_ / 8);
       const size_t n = s.size_ - from;
       if (n + 4 > sizeof(bytes)) Bad("page code stream tail is too long");
-      std::memcpy(bytes, s.codes_ + from, n);
+      if (n != 0) std::memcpy(bytes, s.codes_ + from, n);
       std::memset(bytes + n, 0, 4);
       size = n + 4;
     }
@@ -326,30 +326,42 @@ CompactDictionary ParseDictionary(const uint8_t* data, size_t size) {
 }
 
 size_t EncodedPageBytes(const Column& col, size_t first_row, size_t num_rows) {
+  CheckDictionary(col.dict);
   CheckRows(col, first_row, num_rows);
   const uint32_t* ro = col.row_offsets.data() + first_row;
+  if (ro[num_rows] < ro[0] || ro[num_rows] > col.codes.size()) {
+    Bad("row offsets are outside the code stream");
+  }
+  const size_t ntok = col.dict.num_tokens();
   const uint64_t num_codes = ro[num_rows] - ro[0];
   uint64_t decoded = 0;
-  for (uint64_t c = ro[0]; c < ro[num_rows]; ++c)
+  for (uint32_t c = ro[0]; c < ro[num_rows]; ++c) {
+    if (col.codes[c] >= ntok) Bad("code is outside the dictionary");
     decoded += col.dict.token_len(col.codes[c]);
+  }
+  if (decoded > kMaxPageDecodedBytes) Bad("page decodes to too many bytes");
   return 3 + VarintBytes(num_rows) + VarintBytes(num_codes) + VarintBytes(decoded) +
-         CountsAndIndexBytes(ro, num_rows) +
-         SectionBytes(num_codes, CodeWidth(col.dict.num_tokens()));
+         CountsAndIndexBytes(ro, num_rows) + SectionBytes(num_codes, CodeWidth(ntok));
 }
 
 std::vector<uint8_t> EncodePage(const Column& col, size_t first_row, size_t num_rows) {
   CheckRows(col, first_row, num_rows);
   const uint32_t* ro = col.row_offsets.data() + first_row;
-  if (ro[num_rows] > col.codes.size()) Bad("row offsets are outside the code stream");
+  if (ro[num_rows] < ro[0] || ro[num_rows] > col.codes.size()) {
+    Bad("row offsets are outside the code stream");
+  }
   return EncodePage(col.dict, col.codes.data(), ro, num_rows);
 }
 
 std::vector<uint8_t> EncodePage(const CompactDictionary& dict, const uint16_t* codes,
                                 const uint32_t* row_offsets, size_t num_rows) {
   CheckDictionary(dict);
+  if (row_offsets == nullptr) Bad("row offsets are null");
   if (num_rows > kMaxPageRows) Bad("page has too many rows");
   const uint32_t* ro = row_offsets;
   const CountAndIndexWidths w = WidthsFor(ro, num_rows);
+  const uint64_t num_codes = ro[num_rows] - ro[0];
+  if (codes == nullptr && num_codes != 0) Bad("code stream is null");
   const size_t ntok = dict.num_tokens();
   const size_t code_bits = CodeWidth(ntok);
   uint64_t decoded = 0;
@@ -358,7 +370,6 @@ std::vector<uint8_t> EncodePage(const CompactDictionary& dict, const uint16_t* c
     decoded += dict.token_len(codes[c]);
   }
   if (decoded > kMaxPageDecodedBytes) Bad("page decodes to too many bytes");
-  const uint64_t num_codes = ro[num_rows] - ro[0];
 
   std::vector<uint8_t> out;
   out.push_back(kFormatVersion);
@@ -421,32 +432,49 @@ PageView ParsePage(const uint8_t* page, size_t page_size, size_t num_tokens) {
   return v;
 }
 
-size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
-                  uint8_t* out, size_t out_capacity, int32_t* offsets) {
-  const PageView v = ParsePage(page, page_size, dict.num_tokens());
+size_t DecodePage(const StridedDictionary& dict, const PageView& v, uint8_t* out,
+                  size_t out_capacity, int32_t* offsets,
+                  std::vector<uint32_t>* ends_scratch,
+                  std::vector<uint32_t>* before_scratch) {
+  if (v.code_bits != CodeWidth(dict.num_tokens())) {
+    Bad("dictionary does not match the page");
+  }
   if (out == nullptr || out_capacity < v.decoded_bytes + kDecodePadding) {
     Bad("output buffer is too small for the page");
   }
   if (offsets == nullptr) Bad("page offsets are null");
+  if (ends_scratch == nullptr || before_scratch == nullptr) {
+    Bad("page decode scratch buffers are null");
+  }
 
   // Counts and index are checked before any byte is written. The decode then checks
   // every code against the dictionary and the output bound as it goes, and records
   // where each code's bytes start, which gives each value's offset at its first code.
-  const std::unique_ptr<uint32_t[]> ends(new uint32_t[v.num_rows]);
-  ReadCountsAndIndex(v, ends.get());
-  std::unique_ptr<uint32_t[]> before(new uint32_t[v.num_codes + 1]);
+  ends_scratch->resize(static_cast<size_t>(v.num_rows));
+  ReadCountsAndIndex(v, ends_scratch->data());
+  before_scratch->resize(static_cast<size_t>(v.num_codes) + 1);
   const size_t w =
-      CodeStream(v).DecodeAllRecording(dict, out, out_capacity, before.get());
+      CodeStream(v).DecodeAllRecording(dict, out, out_capacity, before_scratch->data());
   if (w != v.decoded_bytes) Bad("page tokens do not add up to its decoded size");
   // decoded_bytes is below 2^31, so no position was truncated.
-  before[v.num_codes] = static_cast<uint32_t>(w);
+  (*before_scratch)[static_cast<size_t>(v.num_codes)] = static_cast<uint32_t>(w);
   offsets[0] = 0;
-  for (uint64_t r = 0; r < v.num_rows; ++r)
-    offsets[r + 1] = static_cast<int32_t>(before[ends[r]]);
+  for (uint64_t r = 0; r < v.num_rows; ++r) {
+    offsets[r + 1] = static_cast<int32_t>((*before_scratch)[(*ends_scratch)[r]]);
+  }
   return w;
 }
 
+size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
+                  uint8_t* out, size_t out_capacity, int32_t* offsets) {
+  const PageView v = ParsePage(page, page_size, dict.num_tokens());
+  std::vector<uint32_t> ends;
+  std::vector<uint32_t> before;
+  return DecodePage(dict, v, out, out_capacity, offsets, &ends, &before);
+}
+
 void CheckCountsAndIndex(PageView* v) {
+  if (v == nullptr) Bad("page view is null");
   ReadCountsAndIndex(*v, nullptr);
   v->counts_and_index_checked = true;
 }

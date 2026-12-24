@@ -70,6 +70,9 @@ void ValidateRows(const uint8_t* bytes, size_t bytes_len, const uint32_t* offset
   if (offsets == nullptr) {
     throw ParquetException("OnPair offsets must not be null");
   }
+  if (num_rows > std::numeric_limits<uint32_t>::max()) {
+    throw ParquetException("OnPair row count exceeds 32-bit index limit");
+  }
   if (bytes == nullptr && bytes_len != 0) {
     throw ParquetException("OnPair bytes must not be null");
   }
@@ -145,7 +148,7 @@ inline uint64_t LoadLeU64(const uint8_t* data, size_t data_len, size_t len) {
                  ? kBucketPrefixLen
                  : std::min(len, data_len);
   uint64_t v = 0;
-  std::memcpy(&v, data, n);
+  if (n != 0) std::memcpy(&v, data, n);
   return ::arrow::bit_util::FromLittleEndian(v);
 }
 
@@ -516,9 +519,7 @@ class LongestPrefixMatcher {
         BuildTrie(&b);
       }
     } else {
-      uint8_t buf[8];
-      std::memcpy(buf, &suffix, 8);
-      TrieInsert(static_cast<uint32_t>(b.trie_root), buf, slen, id);
+      TrieInsert(static_cast<uint32_t>(b.trie_root), data + kBucketPrefixLen, slen, id);
     }
   }
 
@@ -584,8 +585,9 @@ class LongestPrefixMatcher {
   void BuildTrie(Bucket* b) {
     uint32_t root = TrieAlloc();
     for (const LongEntry& e : b->entries) {
+      const uint64_t le_suffix = ::arrow::bit_util::ToLittleEndian(e.suffix);
       uint8_t buf[8];
-      std::memcpy(buf, &e.suffix, 8);
+      std::memcpy(buf, &le_suffix, 8);
       TrieInsert(root, buf, e.slen, e.token);
     }
     b->entries.clear();
@@ -879,6 +881,7 @@ Column Compress(const uint8_t* bytes, size_t bytes_len, const uint32_t* offsets,
 }
 
 Column PruneUnusedTokens(Column col, bool keep_literals) {
+  ValidateCodes(col.dict, col.codes.data(), col.codes.size());
   const size_t n = col.dict.num_tokens();
   std::vector<uint8_t> used(n, 0);
   for (uint16_t c : col.codes) used[c] = 1;
@@ -1335,7 +1338,9 @@ void CheckPackedStream(const uint8_t* packed, size_t packed_size, size_t ncodes,
 }
 
 void CheckView(const StridedDictionary& dict) {
-  if ((dict.slots == nullptr && !dict.lens.empty()) ||
+  if (dict.token_count > kMaxDictionaryTokens || dict.token_count > dict.lens.size() ||
+      (dict.slots == nullptr && (!dict.lens.empty() || dict.token_count != 0)) ||
+      dict.storage.size() < dict.lens.size() * StridedDictionary::kStride ||
       dict.max_token_len > kMaxTokenSize) {
     throw ParquetException("Invalid OnPair strided dictionary");
   }

@@ -177,12 +177,19 @@ class BaseBinaryBuilder
   /// `offsets[length] - offsets[0]` bytes of value data.
   void UnsafeAppendContiguous(const uint8_t* data, const offset_type* offsets,
                               int64_t length) {
-    const offset_type shift =
-        static_cast<offset_type>(value_data_builder_.length()) - offsets[0];
+    if (length <= 0) return;
+    const int64_t base = value_data_builder_.length();
+    const int64_t start = offsets[0];
+    const int64_t num_bytes = static_cast<int64_t>(offsets[length]) - start;
     offset_type* out = offsets_builder_.mutable_data() + offsets_builder_.length();
-    for (int64_t i = 0; i < length; ++i) out[i] = offsets[i] + shift;
+    for (int64_t i = 0; i < length; ++i) {
+      out[i] =
+          static_cast<offset_type>(base + (static_cast<int64_t>(offsets[i]) - start));
+    }
     offsets_builder_.UnsafeAdvance(length);
-    value_data_builder_.UnsafeAppend(data + offsets[0], offsets[length] - offsets[0]);
+    if (num_bytes > 0) {
+      value_data_builder_.UnsafeAppend(data + start, num_bytes);
+    }
     UnsafeAppendToBitmap(NULLPTR, length);
   }
 

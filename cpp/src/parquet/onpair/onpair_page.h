@@ -113,6 +113,14 @@ PARQUET_EXPORT
 size_t DecodePage(const StridedDictionary& dict, const uint8_t* page, size_t page_size,
                   uint8_t* out, size_t out_capacity, int32_t* offsets);
 
+/// Decode a parsed page using caller-owned scratch vectors to avoid per-page heap
+/// allocations when decoding many pages sequentially.
+PARQUET_EXPORT
+size_t DecodePage(const StridedDictionary& dict, const PageView& v, uint8_t* out,
+                  size_t out_capacity, int32_t* offsets,
+                  std::vector<uint32_t>* ends_scratch,
+                  std::vector<uint32_t>* before_scratch);
+
 /// Check that a parsed page's code counts add up to its code count and that every
 /// row index entry matches them, one pass over the counts, and mark the page checked.
 /// A reader of single rows does this once per page, then reads any row through
