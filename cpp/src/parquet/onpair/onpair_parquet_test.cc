@@ -48,6 +48,7 @@
 #include "parquet/file_reader.h"
 #include "parquet/metadata.h"
 #include "parquet/onpair_encoding_internal.h"
+#include "parquet/page_index.h"
 #include "parquet/properties.h"
 
 namespace parquet {
@@ -507,6 +508,142 @@ TEST(OnPair, ListAndStructColumns) {
     }
     ::arrow::AssertTablesEqual(*table, *Read(file));
   }
+}
+
+TEST(OnPair, PageIndexAndChecksums) {
+  auto table = OneColumn(TextColumn(12000, /*nulls=*/true));
+  for (auto version : {ParquetDataPageVersion::V1, ParquetDataPageVersion::V2}) {
+    auto writer_props = WriterProperties::Builder()
+                            .encoding("s", Encoding::ONPAIR)
+                            ->data_page_version(version)
+                            ->data_pagesize(4096)
+                            ->max_row_group_length(6000)
+                            ->enable_write_page_index()
+                            ->enable_page_checksum()
+                            ->build();
+    auto file = Write(*table, writer_props);
+    ExpectChunkEncodings(file, Encoding::ONPAIR);
+
+    ReaderProperties reader_props;
+    reader_props.set_page_checksum_verification(true);
+    auto pq_reader = ParquetFileReader::Open(
+        std::make_shared<::arrow::io::BufferReader>(file), reader_props);
+    auto page_index = pq_reader->GetPageIndexReader();
+    ASSERT_NE(page_index, nullptr);
+    auto rg_index = page_index->RowGroup(0);
+    ASSERT_NE(rg_index, nullptr);
+    ASSERT_NE(rg_index->GetOffsetIndex(0), nullptr);
+    EXPECT_GT(rg_index->GetOffsetIndex(0)->page_locations().size(), 1u);
+
+    ::parquet::arrow::FileReaderBuilder builder;
+    PARQUET_THROW_NOT_OK(
+        builder.Open(std::make_shared<::arrow::io::BufferReader>(file), reader_props));
+    std::unique_ptr<::parquet::arrow::FileReader> arrow_reader;
+    PARQUET_THROW_NOT_OK(builder.Build(&arrow_reader));
+    PARQUET_ASSIGN_OR_THROW(auto out, arrow_reader->ReadTable());
+    ::arrow::AssertTablesEqual(*table, *out);
+  }
+}
+
+TEST(OnPair, StreamingAllNullPagesAndReadBatchSpaced) {
+  HoldLimit limit(16 << 10);
+  ::arrow::StringBuilder builder;
+  for (int i = 0; i < 4000; ++i) {
+    ARROW_EXPECT_OK(
+        builder.Append("https://example.com/item/" + std::to_string(i % 200)));
+  }
+  for (int i = 0; i < 3000; ++i) {
+    ARROW_EXPECT_OK(builder.AppendNull());
+  }
+  for (int i = 0; i < 4000; ++i) {
+    if (i % 5 == 0) {
+      ARROW_EXPECT_OK(builder.AppendNull());
+    } else {
+      ARROW_EXPECT_OK(builder.Append("tail-record-payload-" + std::to_string(i % 150)));
+    }
+  }
+  ASSERT_OK_AND_ASSIGN(auto values, builder.Finish());
+  auto table = OneColumn(values, /*nullable=*/true);
+  auto props = WriterProperties::Builder()
+                   .encoding("s", Encoding::ONPAIR)
+                   ->data_page_version(ParquetDataPageVersion::V2)
+                   ->data_pagesize(4096)
+                   ->max_row_group_length(table->num_rows())
+                   ->build();
+  auto file = Write(*table, props);
+  ExpectChunkEncodings(file, Encoding::ONPAIR);
+  ::arrow::AssertTablesEqual(*table, *Read(file));
+
+  // Verify small-batch ReadBatch across held, all-null, and streamed pages.
+  auto reader = OpenFile(file);
+  auto col = std::static_pointer_cast<ByteArrayReader>(reader->RowGroup(0)->Column(0));
+  const auto& expected = static_cast<const ::arrow::StringArray&>(*values);
+  constexpr int64_t kBatch = 17;
+  std::vector<int16_t> def_levels(kBatch);
+  std::vector<ByteArray> batch(kBatch);
+  int64_t row = 0;
+  while (row < expected.length()) {
+    int64_t values_read = 0;
+    const int64_t levels_read =
+        col->ReadBatch(kBatch, def_levels.data(), nullptr, batch.data(), &values_read);
+    ASSERT_GT(levels_read, 0);
+    int64_t val_idx = 0;
+    for (int64_t i = 0; i < levels_read; ++i, ++row) {
+      const bool valid = def_levels[i] == 1;
+      EXPECT_EQ(valid, !expected.IsNull(row)) << "row " << row;
+      if (valid) {
+        ASSERT_LT(val_idx, values_read);
+        EXPECT_EQ(std::string(reinterpret_cast<const char*>(batch[val_idx].ptr),
+                              batch[val_idx].len),
+                  expected.GetString(row))
+            << "row " << row;
+        ++val_idx;
+      }
+    }
+    EXPECT_EQ(val_idx, values_read);
+  }
+  EXPECT_EQ(row, expected.length());
+}
+
+TEST(OnPair, ClosePreservesWholeChunkPruningPastHoldLimit) {
+  // Choose a hold limit smaller than a single page so Close() crosses the limit on its
+  // final AddDataPage(); whole_chunk must remain true so absent bytes are pruned.
+  HoldLimit limit(1024);
+  ::arrow::StringBuilder builder;
+  for (int i = 0; i < 500; ++i) {
+    ARROW_EXPECT_OK(builder.Append("aaaaabbbbbcccccdddddeeeeefffff"));
+  }
+  ASSERT_OK_AND_ASSIGN(auto values, builder.Finish());
+  auto table = OneColumn(values, /*nullable=*/false);
+  auto file = Write(*table, OnPairProperties(ParquetDataPageVersion::V1,
+                                             Compression::UNCOMPRESSED, 1 << 20));
+  auto pages = OpenFile(file)->RowGroup(0)->GetColumnPageReader(0);
+  auto page = pages->NextPage();
+  ASSERT_NE(page, nullptr);
+  ASSERT_EQ(page->type(), PageType::DICTIONARY_PAGE);
+  const auto& dict_page = static_cast<const DictionaryPage&>(*page);
+  // Only 6 distinct ASCII letters appear, so a whole-chunk dictionary stays far below
+  // the 256 literal floor that streaming mode keeps.
+  EXPECT_LT(dict_page.num_values(), 256);
+  ::arrow::AssertTablesEqual(*table, *Read(file));
+}
+
+TEST(OnPair, DecoderAndTestHookRejectInvalidArguments) {
+  const uint8_t empty_dict[2] = {1, 0};
+  EXPECT_THROW(MakeOnPairDecoder(nullptr, empty_dict, -1, ::arrow::default_memory_pool()),
+               ParquetException);
+  auto decoder = MakeOnPairDecoder(nullptr, empty_dict, sizeof(empty_dict),
+                                   ::arrow::default_memory_pool());
+  const uint8_t empty_page[6] = {1, 1, 1, 0, 0, 0};
+  EXPECT_THROW(decoder->SetData(-1, empty_page, sizeof(empty_page)), ParquetException);
+  EXPECT_THROW(decoder->SetData(0, empty_page, -1), ParquetException);
+  ASSERT_NO_THROW(decoder->SetData(0, empty_page, sizeof(empty_page)));
+  ByteArray out;
+  EXPECT_THROW(decoder->Decode(&out, -1), ParquetException);
+  uint8_t valid_bits = 0;
+  EXPECT_THROW(decoder->DecodeSpaced(&out, 1, 2, &valid_bits, 0), ParquetException);
+  EXPECT_THROW(SetOnPairWidthsForTesting({7}), ParquetException);
+  EXPECT_THROW(SetOnPairWidthsForTesting({17}), ParquetException);
 }
 
 }  // namespace

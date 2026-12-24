@@ -2998,4 +2998,47 @@ TEST(TestFsstEncoding, HeavyNullsDecodeSpaced) {
   }
 }
 
+TEST(TestFsstEncoding, AllEmptyStringsRoundTrip) {
+  auto encoder = MakeTypedEncoder<ByteArrayType>(Encoding::FSST);
+  std::vector<ByteArray> inputs(64, ByteArray(0, nullptr));
+  encoder->Put(inputs.data(), static_cast<int>(inputs.size()));
+  auto encoded = encoder->FlushValues();
+  ASSERT_NE(nullptr, encoded);
+  ASSERT_GT(encoded->size(), 0);
+
+  auto decoder = MakeTypedDecoder<ByteArrayType>(Encoding::FSST);
+  decoder->SetData(static_cast<int>(inputs.size()), encoded->data(),
+                   static_cast<int>(encoded->size()));
+  std::vector<ByteArray> decoded(inputs.size());
+  ASSERT_EQ(static_cast<int>(inputs.size()),
+            decoder->Decode(decoded.data(), static_cast<int>(decoded.size())));
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    EXPECT_EQ(0u, decoded[i].len) << i;
+  }
+  EXPECT_THROW(decoder->Decode(decoded.data(), -1), ParquetException);
+}
+
+TEST(TestFsstEncoding, DecodeManyShortStringsKeepsPointersValid) {
+  ::arrow::BinaryBuilder builder;
+  constexpr int kCount = 4096;
+  for (int i = 0; i < kCount; ++i) {
+    ASSERT_OK(builder.Append("ab" + std::to_string(i % 10)));
+  }
+  ASSERT_OK_AND_ASSIGN(auto values, builder.Finish());
+  auto encoder = MakeTypedEncoder<ByteArrayType>(Encoding::FSST);
+  encoder->Put(*values);
+  auto encoded = encoder->FlushValues();
+
+  auto decoder = MakeTypedDecoder<ByteArrayType>(Encoding::FSST);
+  decoder->SetData(kCount, encoded->data(), static_cast<int>(encoded->size()));
+  std::vector<ByteArray> decoded(kCount);
+  ASSERT_EQ(kCount, decoder->Decode(decoded.data(), kCount));
+  const auto& binary = checked_cast<const ::arrow::BinaryArray&>(*values);
+  for (int i = 0; i < kCount; ++i) {
+    auto view = binary.GetView(i);
+    ASSERT_EQ(view.size(), static_cast<size_t>(decoded[i].len)) << i;
+    ASSERT_EQ(0, memcmp(decoded[i].ptr, view.data(), view.size())) << i;
+  }
+}
+
 }  // namespace parquet::test

@@ -629,10 +629,14 @@ class TestStringBuilder : public ::testing::Test {
     builder_->UnsafeAppendNull();
     builder_->UnsafeAppendContiguous(reinterpret_cast<const uint8_t*>(data.data()),
                                      offsets.data(), 4);
+    builder_->UnsafeAppendContiguous(nullptr, nullptr, 0);
+    const std::vector<offset_type> empty_offsets = {0, 0, 0};
+    ASSERT_OK(builder_->Reserve(2));
+    builder_->UnsafeAppendContiguous(nullptr, empty_offsets.data(), 2);
     Done();
 
-    CheckStringArray(*result_, {"ab", "", "hello", "", "world", "abc"},
-                     {1, 0, 1, 1, 1, 1});
+    CheckStringArray(*result_, {"ab", "", "hello", "", "world", "abc", "", ""},
+                     {1, 0, 1, 1, 1, 1, 1, 1});
   }
 
   void TestExtendCurrentUnsafe() {

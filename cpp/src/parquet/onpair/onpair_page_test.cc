@@ -421,5 +421,29 @@ TEST(OnPairPage, DecodesCommittedFixtures) {
   }
 }
 
+TEST(OnPairPageWriter, RejectsNullPointersAndInvalidEncodedPageBytes) {
+  CompactDictionary dict;
+  dict.bytes = {'a', 'b'};
+  dict.bytes.resize(2 + kMaxTokenSize, 0);
+  dict.offsets = {0, 1, 2};
+  dict.RecomputeMaxTokenLen();
+
+  const uint16_t codes[1] = {0};
+  const uint32_t offsets[2] = {0, 1};
+  EXPECT_THROW(EncodePage(dict, codes, nullptr, 1), ParquetException);
+  EXPECT_THROW(EncodePage(dict, nullptr, offsets, 1), ParquetException);
+  EXPECT_THROW(CheckCountsAndIndex(nullptr), ParquetException);
+
+  Column bad;
+  bad.dict = dict;
+  bad.codes = {2};  // outside dictionary
+  bad.row_offsets = {0, 1};
+  EXPECT_THROW(EncodedPageBytes(bad, 0, 1), ParquetException);
+
+  bad.codes = {0};
+  bad.row_offsets = {1, 0};  // decreasing offsets
+  EXPECT_THROW(EncodedPageBytes(bad, 0, 1), ParquetException);
+}
+
 }  // namespace
 }  // namespace parquet::onpair

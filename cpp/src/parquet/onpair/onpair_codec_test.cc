@@ -675,5 +675,26 @@ TEST(OnPairDictionaryTokenizer, RejectsByteMissingFromTheDictionary) {
                ParquetException);
 }
 
+TEST(OnPairPrune, RejectsOutOfRangeCodeAndInvalidDictionary) {
+  Column col = test::Compress(HeadRows(), Config{});
+  col.codes.push_back(static_cast<Token>(col.dict.num_tokens()));
+  EXPECT_THROW(PruneUnusedTokens(col), ParquetException);
+
+  Column bad_dict;
+  bad_dict.dict.offsets = {0, 2};
+  bad_dict.dict.bytes = {1};  // shorter than offsets.back()
+  EXPECT_THROW(PruneUnusedTokens(bad_dict), ParquetException);
+}
+
+TEST(OnPairStridedDictionary, RejectsCorruptedView) {
+  StridedDictionary view;
+  view.token_count = 4;
+  view.lens = {1, 1};  // smaller than token_count
+  uint8_t packed[8] = {};
+  uint8_t out[64] = {};
+  EXPECT_THROW(DecompressPacked(view, packed, sizeof(packed), 1, 2, out, sizeof(out)),
+               ParquetException);
+}
+
 }  // namespace
 }  // namespace parquet::onpair
