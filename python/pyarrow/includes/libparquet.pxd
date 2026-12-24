@@ -132,6 +132,7 @@ cdef extern from "parquet/api/schema.h" namespace "parquet" nogil:
         ParquetEncoding_BYTE_STREAM_SPLIT \
             " parquet::Encoding::BYTE_STREAM_SPLIT"
         ParquetEncoding_FSST" parquet::Encoding::FSST"
+        ParquetEncoding_ONPAIR" parquet::Encoding::ONPAIR"
 
     enum ParquetCompression" parquet::Compression::type":
         ParquetCompression_UNCOMPRESSED" parquet::Compression::UNCOMPRESSED"

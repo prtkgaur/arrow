@@ -297,7 +297,21 @@ struct Encoding {
      * Added in 2.8 for FLOAT and DOUBLE.
      * Support for INT32, INT64 and FIXED_LEN_BYTE_ARRAY added in 2.11.
      */
-    BYTE_STREAM_SPLIT = 9
+    BYTE_STREAM_SPLIT = 9,
+    /**
+     * Fast Static Symbol Table (FSST) encoding for BYTE_ARRAY data.
+     * FSST compresses strings using a symbol table that maps 1-8 byte sequences
+     * to single-byte codes. It allows random access to compressed data and works
+     * well with dictionary encoding by compressing dictionary values.
+     */
+    FSST = 10,
+    /**
+     * OnPair static-dictionary encoding for BYTE_ARRAY data, experimental. A column
+     * chunk stores one dictionary page of tokens, with this encoding, and data pages
+     * whose values are sequences of codes into it; each value decodes on its own.
+     * The id is provisional and private to this implementation.
+     */
+    ONPAIR = 11
   };
 };
 

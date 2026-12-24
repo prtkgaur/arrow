@@ -45,6 +45,8 @@ parquet_srcs = files(
     'level_comparison.cc',
     'level_conversion.cc',
     'metadata.cc',
+    'onpair/onpair.cc',
+    'onpair/onpair_page.cc',
     'page_index.cc',
     'platform.cc',
     'printer.cc',
@@ -56,6 +58,8 @@ parquet_srcs = files(
     'stream_writer.cc',
     'types.cc',
     'xxhasher.cc',
+    '../../thirdparty/fsst/libfsst.cpp',
+    '../../thirdparty/fsst/fsst_avx512.cpp',
 )
 
 thrift_dep = dependency('thrift', allow_fallback: false, required: false)
@@ -117,9 +121,12 @@ else
     parquet_srcs += files('encryption/encryption_internal_nossl.cc')
 endif
 
+parquet_fsst_inc = include_directories('../../thirdparty/fsst')
+
 parquet_lib = library(
     'arrow-parquet',
     sources: parquet_srcs,
+    include_directories: [parquet_fsst_inc],
     dependencies: parquet_deps,
     gnu_symbol_visibility: 'inlineshidden',
 )
@@ -246,6 +253,18 @@ parquet_tests = {
         ),
     },
     'file_deserialize_test': {'sources': files('file_deserialize_test.cc')},
+    'onpair-test': {
+        'sources': files(
+            'onpair/onpair_codec_test.cc',
+            'onpair/onpair_page_test.cc',
+            'onpair/onpair_parquet_test.cc',
+        ),
+        'cpp_args': [
+            '-DONPAIR_FIXTURE_DIR="@0@/onpair/fixtures"'.format(
+                meson.current_source_dir(),
+            ),
+        ],
+    },
     'schema_test': {'sources': files('schema_test.cc')},
 }
 
@@ -301,6 +320,8 @@ foreach key, val : parquet_tests
     exc = executable(
         test_name,
         sources: val['sources'] + files('test_util.cc'),
+        include_directories: [parquet_fsst_inc],
+        cpp_args: val.get('cpp_args', []),
         dependencies: parquet_test_dep,
     )
     test(test_name, exc)
