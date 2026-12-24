@@ -84,14 +84,13 @@ class OnPairChunkEncoder {
 PARQUET_EXPORT
 int64_t OnPairHoldLimit();
 
-/// For tests and benchmarks: the hold limit of encoders made after this call. Global and
-/// unsynchronized: call it only while no other thread is writing.
+/// For tests and benchmarks: the hold limit of encoders made after this call.
 PARQUET_EXPORT
 void SetOnPairHoldLimitForTesting(int64_t bytes);
 
-/// For benchmarks: the code widths, in bits, that encoders made after this call train
-/// before keeping the one that stores the chunk smallest. 12 and 16 by default; empty
-/// restores the default. Global and unsynchronized, like SetOnPairHoldLimitForTesting.
+/// For benchmarks: the code widths, in bits (each in 8..16), that encoders made after
+/// this call train before keeping the one that stores the chunk smallest. 12 and 16 by
+/// default; empty restores the default.
 PARQUET_EXPORT
 void SetOnPairWidthsForTesting(std::vector<uint8_t> widths);
 

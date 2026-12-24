@@ -24,8 +24,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <iomanip>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <string>
@@ -1833,26 +1831,33 @@ class FsstEncoder : public EncoderImpl, virtual public TypedEncoder<ByteArrayTyp
     std::vector<unsigned char*> out_ptrs(1);
 
     for (size_t i = 0; i < unencoded_values_.size(); ++i) {
-      const int64_t remaining_capacity =
-          estimated_buffer_size - total_output_size - sizeof(uint32_t);
-      if (ARROW_PREDICT_FALSE(remaining_capacity <= 0)) {
+      const int64_t remaining_capacity = estimated_buffer_size - total_output_size -
+                                         static_cast<int64_t>(sizeof(uint32_t));
+      if (ARROW_PREDICT_FALSE(remaining_capacity < 0)) {
         throw ParquetException("FSST compression buffer exhausted");
       }
-      size_t available = static_cast<size_t>(remaining_capacity);
       size_t input_length = static_cast<size_t>(unencoded_values_[i].len);
-      const unsigned char* input_ptr = unencoded_values_[i].ptr;
-      size_t num_compressed =
-          fsst_compress(encoder_, 1, &input_length, &input_ptr, available,
-                        out_ptr + sizeof(uint32_t), out_lengths.data(), out_ptrs.data());
+      size_t compressed_len = 0;
+      if (input_length > 0) {
+        if (ARROW_PREDICT_FALSE(remaining_capacity == 0)) {
+          throw ParquetException("FSST compression buffer exhausted");
+        }
+        size_t available = static_cast<size_t>(remaining_capacity);
+        const unsigned char* input_ptr = unencoded_values_[i].ptr;
+        size_t num_compressed = fsst_compress(encoder_, 1, &input_length, &input_ptr,
+                                              available, out_ptr + sizeof(uint32_t),
+                                              out_lengths.data(), out_ptrs.data());
 
-      if (num_compressed == 0) {
-        throw ParquetException("FSST compression buffer too small");
+        if (num_compressed == 0) {
+          throw ParquetException("FSST compression buffer too small");
+        }
+        compressed_len = out_lengths[0];
       }
 
-      const uint32_t len = static_cast<uint32_t>(out_lengths[0]);
+      const uint32_t len = static_cast<uint32_t>(compressed_len);
       ::arrow::util::SafeStore(out_ptr, ::arrow::bit_util::ToLittleEndian(len));
-      out_ptr += sizeof(uint32_t) + out_lengths[0];
-      total_output_size += sizeof(uint32_t) + out_lengths[0];
+      out_ptr += sizeof(uint32_t) + compressed_len;
+      total_output_size += sizeof(uint32_t) + compressed_len;
     }
 
     PARQUET_THROW_NOT_OK(output_buffer->Resize(total_output_size));
@@ -1964,8 +1969,19 @@ class FsstEncoder : public EncoderImpl, virtual public TypedEncoder<ByteArrayTyp
 // memory pool.
 
 std::atomic<int64_t> g_onpair_hold_limit{int64_t{64} << 20};
-// Set only by SetOnPairWidthsForTesting, before encoders are made.
-std::vector<uint8_t> g_onpair_widths;
+// Bitmask of dictionary widths in 8..16 set by SetOnPairWidthsForTesting; 0 selects the
+// library's default {12, 16}. Atomic so it is race-free and trivially destructible.
+std::atomic<uint32_t> g_onpair_widths_mask{0};
+
+std::vector<uint8_t> LoadOnPairWidths() {
+  const uint32_t mask = g_onpair_widths_mask.load();
+  std::vector<uint8_t> widths;
+  if (mask == 0) return widths;
+  for (uint8_t b = 8; b <= 16; ++b) {
+    if ((mask & (uint32_t{1} << b)) != 0) widths.push_back(b);
+  }
+  return widths;
+}
 
 class OnPairEncoder : public EncoderImpl,
                       virtual public TypedEncoder<ByteArrayType>,
@@ -1975,7 +1991,7 @@ class OnPairEncoder : public EncoderImpl,
       : EncoderImpl(descr, Encoding::ONPAIR, pool),
         bytes_(pool),
         offsets_(pool),
-        widths_(g_onpair_widths) {
+        widths_(LoadOnPairWidths()) {
     PARQUET_THROW_NOT_OK(offsets_.Append(0));
   }
 
@@ -2178,7 +2194,14 @@ int64_t OnPairHoldLimit() { return g_onpair_hold_limit.load(); }
 void SetOnPairHoldLimitForTesting(int64_t bytes) { g_onpair_hold_limit.store(bytes); }
 
 void SetOnPairWidthsForTesting(std::vector<uint8_t> widths) {
-  g_onpair_widths = std::move(widths);
+  uint32_t mask = 0;
+  for (uint8_t b : widths) {
+    if (b < 8 || b > 16) {
+      throw ParquetException("OnPair dictionary width must be between 8 and 16 bits");
+    }
+    mask |= uint32_t{1} << b;
+  }
+  g_onpair_widths_mask.store(mask);
 }
 
 std::unique_ptr<Encoder> MakeEncoder(Type::type type_num, Encoding::type encoding,

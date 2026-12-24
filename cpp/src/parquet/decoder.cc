@@ -22,8 +22,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <string>
@@ -2390,7 +2388,7 @@ class FsstDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayTyp
       : DecoderImpl(descr, Encoding::FSST), pool_(pool) {}
 
   void SetData(int num_values, const uint8_t* data, int len) override {
-    if (len < static_cast<int>(sizeof(uint32_t))) {
+    if (num_values < 0 || len < static_cast<int>(sizeof(uint32_t))) {
       throw ParquetException("FSST page too small to contain decoder header length");
     }
     const uint32_t header_size =
@@ -2436,6 +2434,9 @@ class FsstDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayTyp
   }
 
   int Decode(ByteArray* buffer, int max_values) override {
+    if (ARROW_PREDICT_FALSE(max_values < 0)) {
+      throw ParquetException("FSST decode count cannot be negative");
+    }
     max_values = std::min(max_values, num_values_);
     if (max_values == 0) {
       return 0;
@@ -2443,7 +2444,8 @@ class FsstDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayTyp
 
     const int64_t estimated_output_size =
         decode_buffer_size_ +
-        static_cast<int64_t>(remaining_bytes_) * kMaxDecompressionExpansion;
+        static_cast<int64_t>(remaining_bytes_) * kMaxDecompressionExpansion +
+        kInitialDecodeBufferSize;
     EnsureDecodeBuffer(estimated_output_size);
 
     int decoded = 0;
@@ -2466,9 +2468,16 @@ class FsstDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayTyp
       next_ += compressed_len;
       remaining_bytes_ -= static_cast<int>(compressed_len);
 
+      const uint8_t* prev_base = decode_buffer_->data();
       uint8_t* value_ptr = nullptr;
       const size_t decompressed_len =
           DecompressValue(compressed_ptr, compressed_len, &value_ptr);
+      const uint8_t* new_base = decode_buffer_->data();
+      if (ARROW_PREDICT_FALSE(new_base != prev_base)) {
+        for (int j = 0; j < decoded; ++j) {
+          buffer[j].ptr = new_base + (buffer[j].ptr - prev_base);
+        }
+      }
 
       buffer[decoded].ptr = value_ptr;
       buffer[decoded].len = static_cast<uint32_t>(decompressed_len);
@@ -2675,6 +2684,9 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
   OnPairDecoder(const ColumnDescriptor* descr, const uint8_t* dictionary,
                 int64_t dictionary_size, ::arrow::MemoryPool* pool)
       : DecoderImpl(descr, Encoding::ONPAIR), pool_(pool) {
+    if (dictionary_size < 0) {
+      throw ParquetException("ONPAIR dictionary page size cannot be negative");
+    }
     view_.Build(
         onpair::ParseDictionary(dictionary, static_cast<size_t>(dictionary_size)));
   }
@@ -2682,6 +2694,9 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
   // The page is checked and decoded on its first read, not here: the column reader
   // sets every page it reaches, including pages it then skips whole.
   void SetData(int num_values, const uint8_t* data, int len) override {
+    if (num_values < 0 || len < 0) {
+      throw ParquetException("ONPAIR page header has negative length or value count");
+    }
     const onpair::PageView v =
         onpair::ParsePage(data, static_cast<size_t>(len), view_.num_tokens());
     // The page stores its non-null values; the page header counts nulls as well.
@@ -2689,13 +2704,15 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
       throw ParquetException("ONPAIR page holds more values than its header");
     }
     num_values_ = static_cast<int>(v.num_rows);
-    page_ = data;
-    page_size_ = len;
+    page_view_ = v;
     decoded_rows_ = -1;
     next_ = 0;
   }
 
   int Decode(ByteArray* buffer, int max_values) override {
+    if (ARROW_PREDICT_FALSE(max_values < 0)) {
+      throw ParquetException("ONPAIR decode count cannot be negative");
+    }
     max_values = std::min(max_values, num_values_);
     if (max_values > 0) DecodePage();
     const uint8_t* base = decoded_ ? decoded_->data() : nullptr;
@@ -2711,6 +2728,7 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
 
   int DecodeSpaced(ByteArray* buffer, int num_values, int null_count,
                    const uint8_t* valid_bits, int64_t valid_bits_offset) override {
+    CheckValueAndNullCounts(num_values, null_count);
     if (null_count == 0) return Decode(buffer, num_values);
     const int values = TakeValues(num_values - null_count);
     int index = 0;
@@ -2727,6 +2745,7 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
   int DecodeArrow(int num_values, int null_count, const uint8_t* valid_bits,
                   int64_t valid_bits_offset,
                   typename EncodingTraits<ByteArrayType>::Accumulator* out) override {
+    CheckValueAndNullCounts(num_values, null_count);
     // The page is decoded, so the bytes these values take are known exactly, and the
     // builder can reserve them once and append without checking its capacity.
     if (null_count == 0) {
@@ -2759,6 +2778,7 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
       int num_values, int null_count, const uint8_t* valid_bits,
       int64_t valid_bits_offset,
       typename EncodingTraits<ByteArrayType>::DictAccumulator* builder) override {
+    CheckValueAndNullCounts(num_values, null_count);
     const int values = TakeValues(num_values - null_count);
     PARQUET_THROW_NOT_OK(builder->Reserve(num_values));
     int index = 0;
@@ -2776,6 +2796,13 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
   }
 
  private:
+  static void CheckValueAndNullCounts(int num_values, int null_count) {
+    if (ARROW_PREDICT_FALSE(num_values < 0 || null_count < 0 ||
+                            null_count > num_values)) {
+      throw ParquetException("ONPAIR decode has invalid value or null count");
+    }
+  }
+
   // Appends the next `n` values straight from the decoded page into a BINARY or STRING
   // builder, with no ByteArray views in between, and returns how many it appended.
   // Returns -1, appending nothing, when the builder is of another type or the values
@@ -2804,9 +2831,7 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
   // The whole current page into decoded_ and offsets_, once.
   void DecodePage() {
     if (decoded_rows_ >= 0) return;
-    const onpair::PageView v =
-        onpair::ParsePage(page_, static_cast<size_t>(page_size_), view_.num_tokens());
-    const int64_t capacity = static_cast<int64_t>(v.decoded_bytes) +
+    const int64_t capacity = static_cast<int64_t>(page_view_.decoded_bytes) +
                              static_cast<int64_t>(onpair::kDecodePadding);
     if (!decoded_) {
       PARQUET_ASSIGN_OR_THROW(decoded_,
@@ -2814,11 +2839,11 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
     } else {
       PARQUET_THROW_NOT_OK(decoded_->Resize(capacity, /*shrink_to_fit=*/false));
     }
-    offsets_.resize(static_cast<size_t>(v.num_rows) + 1);
-    onpair::DecodePage(view_, page_, static_cast<size_t>(page_size_),
-                       decoded_->mutable_data(), static_cast<size_t>(capacity),
-                       offsets_.data());
-    decoded_rows_ = static_cast<int64_t>(v.num_rows);
+    offsets_.resize(static_cast<size_t>(page_view_.num_rows) + 1);
+    onpair::DecodePage(view_, page_view_, decoded_->mutable_data(),
+                       static_cast<size_t>(capacity), offsets_.data(), &ends_scratch_,
+                       &before_scratch_);
+    decoded_rows_ = static_cast<int64_t>(page_view_.num_rows);
   }
 
   // The next `n` values into temp_, all of them or a ParquetException.
@@ -2836,8 +2861,9 @@ class OnPairDecoder : public DecoderImpl, virtual public TypedDecoder<ByteArrayT
   ::arrow::MemoryPool* pool_;
   std::shared_ptr<::arrow::ResizableBuffer> decoded_;
   std::vector<int32_t> offsets_;
-  const uint8_t* page_ = nullptr;
-  int page_size_ = 0;
+  std::vector<uint32_t> ends_scratch_;
+  std::vector<uint32_t> before_scratch_;
+  onpair::PageView page_view_;
   int64_t decoded_rows_ = -1;  // -1 until the current page is decoded
   int next_ = 0;
   std::vector<ByteArray> temp_;

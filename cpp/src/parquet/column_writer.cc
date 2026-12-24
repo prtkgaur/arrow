@@ -1050,7 +1050,7 @@ void ColumnWriterImpl::AddDataPage() {
   num_buffered_rows_ = 0;
   num_buffered_nulls_ = 0;
 
-  if (onpair_holding_ && OnPairHoldLimitReached()) {
+  if (onpair_holding_ && !closed_ && OnPairHoldLimitReached()) {
     WriteHeldOnPairPages(/*whole_chunk=*/false);
   }
 }
@@ -1061,10 +1061,14 @@ void ColumnWriterImpl::HoldPage(int64_t definition_levels_rle_size,
   std::shared_ptr<ResizableBuffer> levels =
       AllocateBuffer(allocator_, definition_levels_rle_size + repetition_levels_rle_size);
   uint8_t* out = levels->mutable_data();
-  memcpy(out, repetition_levels_rle_->data(),
-         static_cast<size_t>(repetition_levels_rle_size));
-  memcpy(out + repetition_levels_rle_size, definition_levels_rle_->data(),
-         static_cast<size_t>(definition_levels_rle_size));
+  if (repetition_levels_rle_size > 0) {
+    memcpy(out, repetition_levels_rle_->data(),
+           static_cast<size_t>(repetition_levels_rle_size));
+  }
+  if (definition_levels_rle_size > 0) {
+    memcpy(out + repetition_levels_rle_size, definition_levels_rle_->data(),
+           static_cast<size_t>(definition_levels_rle_size));
+  }
   held.levels = std::move(levels);
   held.definition_levels_size = definition_levels_rle_size;
   held.repetition_levels_size = repetition_levels_rle_size;
@@ -1093,8 +1097,12 @@ void ColumnWriterImpl::WriteHeldPage(const HeldPage& held,
   if (properties_->data_page_version() == ParquetDataPageVersion::V1) {
     PARQUET_THROW_NOT_OK(uncompressed_data_->Resize(uncompressed_size, false));
     uint8_t* out = uncompressed_data_->mutable_data();
-    memcpy(out, held.levels->data(), static_cast<size_t>(levels_size));
-    memcpy(out + levels_size, values->data(), static_cast<size_t>(values->size()));
+    if (levels_size > 0) {
+      memcpy(out, held.levels->data(), static_cast<size_t>(levels_size));
+    }
+    if (values->size() > 0) {
+      memcpy(out + levels_size, values->data(), static_cast<size_t>(values->size()));
+    }
     std::shared_ptr<Buffer> data = uncompressed_data_;
     if (pager_->has_compressor()) {
       pager_->Compress(*uncompressed_data_, compressor_temp_buffer_.get());
@@ -1115,9 +1123,14 @@ void ColumnWriterImpl::WriteHeldPage(const HeldPage& held,
       compressed ? std::static_pointer_cast<Buffer>(compressor_temp_buffer_) : values;
   std::shared_ptr<ResizableBuffer> combined =
       AllocateBuffer(allocator_, levels_size + stored->size());
-  memcpy(combined->mutable_data(), held.levels->data(), static_cast<size_t>(levels_size));
-  memcpy(combined->mutable_data() + levels_size, stored->data(),
-         static_cast<size_t>(stored->size()));
+  if (levels_size > 0) {
+    memcpy(combined->mutable_data(), held.levels->data(),
+           static_cast<size_t>(levels_size));
+  }
+  if (stored->size() > 0) {
+    memcpy(combined->mutable_data() + levels_size, stored->data(),
+           static_cast<size_t>(stored->size()));
+  }
   DataPageV2 page(combined, held.num_values, held.num_nulls, held.num_rows, encoding,
                   static_cast<int32_t>(held.definition_levels_size),
                   static_cast<int32_t>(held.repetition_levels_size), uncompressed_size,
@@ -1690,6 +1703,14 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
 
   void WriteHeldOnPairPages(bool whole_chunk) override {
     OnPairChunkEncoder* chunk = onpair_encoder();
+    if (held_pages_.empty()) {
+      encoding_ = Encoding::PLAIN;
+      held_page_bytes_ = 0;
+      total_compressed_bytes_ = 0;
+      chunk->Stream(/*plain=*/true);
+      onpair_holding_ = false;
+      return;
+    }
     chunk->Train(whole_chunk);
     // Price both forms of the held pages as they would be stored, after compression.
     // The levels and the page headers are the same either way; OnPair adds its
@@ -1721,6 +1742,7 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
     }
     held_pages_.clear();
     held_page_bytes_ = 0;
+    total_compressed_bytes_ = 0;
     chunk->Stream(use_plain);
     onpair_holding_ = false;
   }

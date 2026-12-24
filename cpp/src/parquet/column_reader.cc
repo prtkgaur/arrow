@@ -839,7 +839,8 @@ class ColumnReaderImplBase {
     }
 
     auto it = decoders_.find(encoding);
-    if (it != decoders_.end()) {
+    if (it != decoders_.end() ||
+        decoders_.find(static_cast<int>(Encoding::ONPAIR)) != decoders_.end()) {
       throw ParquetException("Column cannot have more than one dictionary.");
     }
 
@@ -951,8 +952,12 @@ class ColumnReaderImplBase {
   void ConfigureOnPairDictionary(const DictionaryPage* page) {
     if constexpr (std::is_same_v<DType, ByteArrayType>) {
       const int key = static_cast<int>(Encoding::ONPAIR);
-      if (decoders_.find(key) != decoders_.end()) {
+      if (decoders_.find(key) != decoders_.end() ||
+          decoders_.find(static_cast<int>(Encoding::RLE_DICTIONARY)) != decoders_.end()) {
         throw ParquetException("Column cannot have more than one dictionary.");
+      }
+      if (page->size() < 0 || page->num_values() < 0) {
+        throw ParquetException("Invalid ONPAIR dictionary page header");
       }
       decoders_[key] = MakeOnPairDecoder(descr_, page->data(), page->size(), pool_);
     } else {
