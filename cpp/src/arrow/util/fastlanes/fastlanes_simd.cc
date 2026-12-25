@@ -26,6 +26,18 @@
 
 namespace arrow::util::fastlanes {
 
-ARROW_FASTLANES_DEFINE_TARGET(Avx2, xsimd::default_arch)
+void UnpackBlockAvx2(uint8_t bit_width, const uint8_t* packed, uint32_t* grid,
+                     uint32_t frame) {
+  detail::UnpackTarget<xsimd::default_arch>(bit_width, packed, grid, frame);
+}
+
+void PrefixSumAndUntransposeAvx2(uint32_t* grid, const uint32_t* bases, uint32_t* out) {
+  detail::PrefixSumAndUntranspose<xsimd::default_arch>(grid, bases, out);
+}
+
+void FusedDecodeAvx2(uint8_t bit_width, const uint8_t* packed, uint32_t frame,
+                     const uint32_t* bases, uint32_t* out) {
+  detail::FusedDecodeTarget<xsimd::default_arch>(bit_width, packed, frame, bases, out);
+}
 
 }  // namespace arrow::util::fastlanes

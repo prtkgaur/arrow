@@ -61,23 +61,37 @@ constexpr std::array<PackFn, 33> MakePackTable(std::integer_sequence<int, I...>)
 #endif
 
 // clang-format off
-#define ARROW_FASTLANES_DISPATCH(Name, Fn)                \
-  struct Name {                                           \
-    using FunctionType = decltype(&Fn##Baseline);         \
-    static constexpr auto targets() {                     \
-      return std::array{                                  \
-          ARROW_DISPATCH_TARGET_NONE(&Fn##Baseline)       \
-          ARROW_FASTLANES_TARGET_AVX2(&Fn##Avx2)          \
-      };                                                  \
-    }                                                     \
-  };
+struct UnpackBlockDynamicFunction {
+  using FunctionType = decltype(&UnpackBlockBaseline);
+  static constexpr auto targets() {
+    return std::array{
+        ARROW_DISPATCH_TARGET_NONE(&UnpackBlockBaseline)
+        ARROW_FASTLANES_TARGET_AVX2(&UnpackBlockAvx2)
+    };
+  }
+};
+
+struct PrefixSumAndUntransposeDynamicFunction {
+  using FunctionType = decltype(&PrefixSumAndUntransposeBaseline);
+  static constexpr auto targets() {
+    return std::array{
+        ARROW_DISPATCH_TARGET_NONE(&PrefixSumAndUntransposeBaseline)
+        ARROW_FASTLANES_TARGET_AVX2(&PrefixSumAndUntransposeAvx2)
+    };
+  }
+};
+
+struct FusedDecodeDynamicFunction {
+  using FunctionType = decltype(&FusedDecodeBaseline);
+  static constexpr auto targets() {
+    return std::array{
+        ARROW_DISPATCH_TARGET_NONE(&FusedDecodeBaseline)
+        ARROW_FASTLANES_TARGET_AVX2(&FusedDecodeAvx2)
+    };
+  }
+};
 // clang-format on
 
-ARROW_FASTLANES_DISPATCH(UnpackBlockDynamicFunction, UnpackBlock)
-ARROW_FASTLANES_DISPATCH(PrefixSumAndUntransposeDynamicFunction, PrefixSumAndUntranspose)
-ARROW_FASTLANES_DISPATCH(FusedDecodeDynamicFunction, FusedDecode)
-
-#undef ARROW_FASTLANES_DISPATCH
 #undef ARROW_FASTLANES_TARGET_AVX2
 
 }  // namespace

@@ -313,8 +313,7 @@ void CheckTargetsAtWidth() {
   const DeltaBlock block(kBitWidth);
   const uint8_t* packed = Bytes(block.packed);
   std::vector<uint32_t> plain_grid(kBlockSize), plain_out(kBlockSize);
-  detail::UnpackBlock<kBitWidth, /*kHasFrame=*/true>(packed, plain_grid.data(),
-                                                     block.frame);
+  detail::UnpackBlock<kBitWidth>(packed, plain_grid.data(), block.frame);
   std::vector<uint32_t> grid_copy(plain_grid);
   detail::PrefixSumAndUntranspose(grid_copy.data(), block.bases.data(), plain_out.data());
   std::vector<uint32_t> plain_fused(kBlockSize);

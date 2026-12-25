@@ -30,25 +30,25 @@
 
 namespace arrow::util::fastlanes {
 
-#define ARROW_FASTLANES_DECLARE_TARGET(Target)                                    \
-  ARROW_EXPORT void UnpackBlock##Target(uint8_t bit_width, const uint8_t* packed, \
-                                        uint32_t* grid, uint32_t frame);          \
-  ARROW_EXPORT void PrefixSumAndUntranspose##Target(                              \
-      uint32_t* grid, const uint32_t* bases, uint32_t* out);                      \
-  ARROW_EXPORT void FusedDecode##Target(uint8_t bit_width, const uint8_t* packed, \
-                                        uint32_t frame, const uint32_t* bases,    \
-                                        uint32_t* out);
-
 // The baseline target is compiled at the build's own instruction set. It is the
 // dispatch fallback and the only target that always exists.
-ARROW_FASTLANES_DECLARE_TARGET(Baseline)
+ARROW_EXPORT void UnpackBlockBaseline(uint8_t bit_width, const uint8_t* packed,
+                                      uint32_t* grid, uint32_t frame);
+ARROW_EXPORT void PrefixSumAndUntransposeBaseline(uint32_t* grid, const uint32_t* bases,
+                                                  uint32_t* out);
+ARROW_EXPORT void FusedDecodeBaseline(uint8_t bit_width, const uint8_t* packed,
+                                      uint32_t frame, const uint32_t* bases,
+                                      uint32_t* out);
 
 // A vector target is declared under exactly the condition CMake uses to compile
 // it.
 #if defined(ARROW_HAVE_RUNTIME_AVX2)
-ARROW_FASTLANES_DECLARE_TARGET(Avx2)
+ARROW_EXPORT void UnpackBlockAvx2(uint8_t bit_width, const uint8_t* packed,
+                                  uint32_t* grid, uint32_t frame);
+ARROW_EXPORT void PrefixSumAndUntransposeAvx2(uint32_t* grid, const uint32_t* bases,
+                                              uint32_t* out);
+ARROW_EXPORT void FusedDecodeAvx2(uint8_t bit_width, const uint8_t* packed,
+                                  uint32_t frame, const uint32_t* bases, uint32_t* out);
 #endif
-
-#undef ARROW_FASTLANES_DECLARE_TARGET
 
 }  // namespace arrow::util::fastlanes

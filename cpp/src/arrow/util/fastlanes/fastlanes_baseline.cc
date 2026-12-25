@@ -36,6 +36,19 @@ using BaselineArch = void;
 #endif
 }  // namespace
 
-ARROW_FASTLANES_DEFINE_TARGET(Baseline, BaselineArch)
+void UnpackBlockBaseline(uint8_t bit_width, const uint8_t* packed, uint32_t* grid,
+                         uint32_t frame) {
+  detail::UnpackTarget<BaselineArch>(bit_width, packed, grid, frame);
+}
+
+void PrefixSumAndUntransposeBaseline(uint32_t* grid, const uint32_t* bases,
+                                     uint32_t* out) {
+  detail::PrefixSumAndUntranspose<BaselineArch>(grid, bases, out);
+}
+
+void FusedDecodeBaseline(uint8_t bit_width, const uint8_t* packed, uint32_t frame,
+                         const uint32_t* bases, uint32_t* out) {
+  detail::FusedDecodeTarget<BaselineArch>(bit_width, packed, frame, bases, out);
+}
 
 }  // namespace arrow::util::fastlanes

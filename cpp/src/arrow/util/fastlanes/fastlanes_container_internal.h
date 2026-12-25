@@ -40,13 +40,6 @@
 #include "arrow/util/fastlanes/fastlanes_order_internal.h"
 #include "arrow/util/macros.h"
 
-// Placed between a lambda's parameter list and its body.
-#if defined(__GNUC__)
-#  define ARROW_FASTLANES_FORCE_INLINE_LAMBDA __attribute__((always_inline))
-#else
-#  define ARROW_FASTLANES_FORCE_INLINE_LAMBDA
-#endif
-
 namespace arrow::util::fastlanes {
 
 /// \brief The low `bits` bits set, or every bit when `bits` is 32.
@@ -74,7 +67,9 @@ using Batch = xsimd::batch<uint32_t, Arch>;
 
 template <typename Arch>
 ARROW_FORCE_INLINE Batch<Arch> LoadBatch(const uint8_t* address) {
-  typename Batch<Arch>::register_type value;
+  using Register = typename Batch<Arch>::register_type;
+  static_assert(std::is_trivially_copyable_v<Register>);
+  Register value;
   std::memcpy(&value, address, sizeof(value));
   return Batch<Arch>(value);
 }
@@ -86,14 +81,10 @@ ARROW_FORCE_INLINE Batch<Arch> LoadBatch(const uint32_t* address) {
 
 template <typename Arch>
 ARROW_FORCE_INLINE void StoreBatch(const Batch<Arch>& v, uint32_t* address) {
-  const typename Batch<Arch>::register_type value = v;
+  using Register = typename Batch<Arch>::register_type;
+  static_assert(std::is_trivially_copyable_v<Register>);
+  const Register value = v;
   std::memcpy(address, &value, sizeof(value));
-}
-
-/// \brief Call `f` with each of `Ks` as a compile-time constant.
-template <typename F, int... Ks>
-ARROW_FORCE_INLINE void Unroll(F&& f, std::integer_sequence<int, Ks...>) {
-  (f(std::integral_constant<int, Ks>{}), ...);
 }
 
 /// \brief Row `kRow` of lane `lane` of a block packed at `kBitWidth` bits.
@@ -157,9 +148,28 @@ void PackBlock(const uint32_t* ARROW_RESTRICT in, uint8_t* ARROW_RESTRICT out) {
   }
 }
 
-/// \brief Unpack a block packed at `kBitWidth` bits to its 1024 values, in the
-/// order they were packed. With kHasFrame, `frame` is added in the store.
-template <int kBitWidth, bool kHasFrame = false, typename Arch = void>
+template <int kBitWidth, int kRow, typename Arch>
+ARROW_FORCE_INLINE void UnpackRow(const uint8_t* ARROW_RESTRICT packed,
+                                  uint32_t* ARROW_RESTRICT out,
+                                  const Batch<Arch>& frames) {
+  constexpr int kN = static_cast<int>(Batch<Arch>::size);
+  for (int lane = 0; lane < kLanes; lane += kN) {
+    auto v = ExtractRow<kBitWidth, kRow, Arch>(packed, lane) + frames;
+    StoreBatch<Arch>(v, out + kRow * kLanes + lane);
+  }
+}
+
+template <int kBitWidth, typename Arch, int... kRow>
+ARROW_FORCE_INLINE void UnpackAllRows(const uint8_t* ARROW_RESTRICT packed,
+                                      uint32_t* ARROW_RESTRICT out, uint32_t frame,
+                                      std::integer_sequence<int, kRow...>) {
+  const Batch<Arch> frames(frame);
+  (UnpackRow<kBitWidth, kRow, Arch>(packed, out, frames), ...);
+}
+
+/// \brief Unpack a block packed at `kBitWidth` bits to its 1024 values, adding
+/// `frame` to each.
+template <int kBitWidth, typename Arch = void>
 void UnpackBlock(const uint8_t* ARROW_RESTRICT packed, uint32_t* ARROW_RESTRICT out,
                  uint32_t frame = 0) {
   static_assert(kBitWidth >= 1 && kBitWidth <= 32);
@@ -172,38 +182,23 @@ void UnpackBlock(const uint8_t* ARROW_RESTRICT packed, uint32_t* ARROW_RESTRICT 
       // Two loops rather than a test inside one, so that each vectorizes.
       if (end_word == word) {
         for (int lane = 0; lane < kLanes; ++lane) {
-          uint32_t v =
-              (LoadWord(packed, word * kLanes + lane) >> shift) & LowBits(kBitWidth);
-          if constexpr (kHasFrame) v += frame;
-          out[row * kLanes + lane] = v;
+          out[row * kLanes + lane] =
+              ((LoadWord(packed, word * kLanes + lane) >> shift) & LowBits(kBitWidth)) +
+              frame;
         }
       } else {
         for (int lane = 0; lane < kLanes; ++lane) {
-          uint32_t v = ((LoadWord(packed, word * kLanes + lane) >> shift) |
-                        (LoadWord(packed, end_word * kLanes + lane) << (32 - shift))) &
-                       LowBits(kBitWidth);
-          if constexpr (kHasFrame) v += frame;
-          out[row * kLanes + lane] = v;
+          const uint32_t v =
+              ((LoadWord(packed, word * kLanes + lane) >> shift) |
+               (LoadWord(packed, end_word * kLanes + lane) << (32 - shift))) &
+              LowBits(kBitWidth);
+          out[row * kLanes + lane] = v + frame;
         }
       }
     }
   } else {
-    using BatchType = Batch<Arch>;
-    constexpr int kN = static_cast<int>(BatchType::size);
-    const BatchType frames(frame);
-    Unroll(
-        [&](auto row_constant) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
-          constexpr int kRow = decltype(row_constant)::value;
-          Unroll(
-              [&](auto group_constant) ARROW_FASTLANES_FORCE_INLINE_LAMBDA {
-                constexpr int kLane = decltype(group_constant)::value * kN;
-                auto v = ExtractRow<kBitWidth, kRow, Arch>(packed, kLane);
-                if constexpr (kHasFrame) v += frames;
-                StoreBatch<Arch>(v, out + kRow * kLanes + kLane);
-              },
-              std::make_integer_sequence<int, kLanes / kN>{});
-        },
-        std::make_integer_sequence<int, kRows>{});
+    UnpackAllRows<kBitWidth, Arch>(packed, out, frame,
+                                   std::make_integer_sequence<int, kRows>{});
   }
 }
 
